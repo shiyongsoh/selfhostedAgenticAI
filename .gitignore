@@ -1,0 +1,18 @@
+# Settings and keys
+/.env
+
+# Portal data: agents, connections, chat history (created by the portal)
+/data/*
+!/data/README.txt
+
+# Agent workspace: inputs, outputs and code the agents write
+/workspace/*
+!/workspace/README.txt
+
+# Model files dropped in for import
+/models/*
+!/models/README.txt
+
+# Code copied out of the containers for editing (see README, "Changing the code")
+/portal-code/
+/server.py

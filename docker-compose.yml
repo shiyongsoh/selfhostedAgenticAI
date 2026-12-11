@@ -1,0 +1,2771 @@
+# Agent portal: chat with AI agents that write and run code, on any model.
+# This one file is everything: the portal's code, the sandbox's code and all settings.
+# Put it in an empty folder and run `docker compose up -d`, then open http://localhost:8080
+#
+# Folders created next to this file (the only things exposed outside Docker):
+#   ./workspace  -> files agents read, write and run          (sandbox /workspace)
+#   ./data       -> agents, model connections, chat history   (portal /data)
+#   ./models     -> drop .gguf files here to import them into Ollama
+# API keys you enter in the portal are kept in a Docker volume, not in these folders.
+#
+# Commands (run in this folder):
+#   docker compose up -d                  start everything (builds the images; quick after the first time,
+#                                         and picks up any changes you make to the code in this file)
+#   docker compose --profile cpu up -d --scale ollama=0
+#                                         start on a machine without an NVIDIA GPU
+#   docker compose down                   stop everything (chats, models and workspace are kept)
+#   docker compose ps                     show services
+#   docker compose logs -f portal         follow a service's logs (portal, sandbox, ollama)
+#   docker compose exec sandbox bash      shell inside the sandbox, as the agents see it
+#
+# Settings (all optional). Put them in a .env file next to this one, e.g. `BIND_ADDR=0.0.0.0`:
+#   PORTAL_API_KEY=          login key for the portal and its API; empty = no login.
+#                            Set one before exposing the portal to other machines.
+#   BIND_ADDR=127.0.0.1      127.0.0.1 = this PC only; 0.0.0.0 = reachable from other machines
+#   HF_TOKEN=                pre-fill keys on first start (you can also enter them in the portal)
+#   ANTHROPIC_API_KEY=
+#   OPENAI_API_KEY=
+#   OLLAMA_CONTEXT_LENGTH=8192   lower on small GPUs so models fit in VRAM; raise on big ones
+#   OLLAMA_NUM_PARALLEL=1        Ollama requests handled at once (raise on big GPUs)
+#   SANDBOX_CPUS=4               CPU and memory limits for agent code
+#   SANDBOX_MEMORY=8g
+
+x-hardened: &hardened
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  read_only: true
+  tmpfs: [/tmp:size=2g]
+  restart: unless-stopped
+
+services:
+  # ------------------------------------------------------------------ setup (runs once, then exits)
+  # Creates the host folders and their readmes, and gives them to uid 1000 (the user the portal
+  # and sandbox run as) so they're writable on Linux too. Never overwrites a file that exists.
+  setup:
+    image: busybox:1.37
+    restart: "no"
+    network_mode: none
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./workspace:/host/workspace
+      - ./data:/host/data
+      - ./models:/host/models
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        mkdir -p /host/workspace/inputs /host/workspace/outputs /host/workspace/scripts /host/data/chats /host/models
+        put() { [ -e "$$1" ] || { cat > "$$1"; echo "created $$1"; }; }
+        put /host/workspace/README.txt <<'EOF'
+        Shared workspace. Agents see this folder as /workspace; nothing else on this PC.
+
+          inputs/   put files here for agents to use (chat attachments land here too)
+          outputs/  agents are asked to save their results here
+          scripts/  reusable code the agents write
+
+        You can add, edit or delete anything here while the portal is running.
+        EOF
+        put /host/models/README.txt <<'EOF'
+        Drop .gguf model files here, then import them from the portal's Models page
+        (http://localhost:8080/#/models, Ollama card -> "Import from the models folder").
+        The portal only reads this folder; downloaded models are kept in a Docker volume.
+        EOF
+        put /host/data/README.txt <<'EOF'
+        Portal data, managed by the portal (edit agents and models in the web page instead):
+
+          agents.json       agents and their settings
+          connections.json  where models come from (API keys are kept in a Docker volume, not here)
+          chats/            chat history
+
+        Back up this folder to keep your agents and chats.
+        EOF
+        for d in workspace workspace/inputs workspace/outputs workspace/scripts data data/chats models; do
+          chown 1000:1000 "/host/$$d" 2>/dev/null || true
+        done
+        echo "setup done"
+
+  # ------------------------------------------------------------------ portal (UI + API + agent engine)
+  portal:
+    <<: *hardened
+    build:
+      context: .                      # nothing is read from this folder; all code is below
+      dockerfile_inline: |
+        # syntax=docker/dockerfile:1
+        FROM python:3.12-slim-bookworm
+        ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+        RUN pip install anthropic fastapi uvicorn httpx python-multipart
+        RUN useradd --create-home --uid 1000 app && mkdir -p /secrets /data && chown app:app /secrets /data
+
+        COPY <<'__MAIN_PY__' /app/main.py
+        """Agent portal: REST API + web UI."""
+        import asyncio
+        import hashlib
+        import json
+        import os
+        import secrets
+        from pathlib import Path
+
+        import httpx
+        from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+        from fastapi.responses import FileResponse, StreamingResponse
+        from fastapi.staticfiles import StaticFiles
+        from pydantic import BaseModel, Field
+        from starlette.background import BackgroundTask
+
+        from engine import Engine, sandbox
+        from providers import ProviderError, provider_for
+        from store import AGENT_DEFAULTS, Agents, ChatStore, Connections
+
+        API_KEY = os.environ.get("PORTAL_API_KEY", "")
+        MODELS_DIR = Path(os.environ.get("MODELS_DIR", "/models"))
+        STATIC = Path(__file__).parent / "static"
+
+        connections = Connections()
+        agents = Agents()
+        chats = ChatStore()
+        engine = Engine(agents, connections)
+        app = FastAPI(title="Agent Portal", version="2.0")
+        app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+        @app.middleware("http")
+        async def no_stale_ui(request, call_next):
+            """Make browsers re-check the UI files on every load so updates show up without a hard refresh."""
+            resp = await call_next(request)
+            if request.url.path == "/" or request.url.path.startswith("/static/"):
+                resp.headers["Cache-Control"] = "no-cache"
+            return resp
+
+
+        def auth(request: Request):
+            if not API_KEY:
+                return
+            header = request.headers.get("authorization", "")
+            token = header[7:] if header.lower().startswith("bearer ") else request.query_params.get("key", "")
+            if not secrets.compare_digest(token, API_KEY):
+                raise HTTPException(401, "invalid or missing API key")
+
+
+        A = [Depends(auth)]
+
+
+        def ndjson(gen):
+            return StreamingResponse(gen, media_type="application/x-ndjson")
+
+
+        @app.get("/", include_in_schema=False)
+        async def index():
+            return FileResponse(STATIC / "index.html")
+
+
+        @app.get("/api/info", dependencies=A)
+        async def info():
+            return {"auth": bool(API_KEY), "agent_defaults": AGENT_DEFAULTS}
+
+
+        # ===================================================================== connections & models
+        class ConnIn(BaseModel):
+            name: str
+            type: str
+            base_url: str
+            api_key: str | None = None
+
+
+        def _conn(cid: str) -> dict:
+            c = connections.get(cid)
+            if not c:
+                raise HTTPException(404, "no such connection")
+            return c
+
+
+        @app.get("/api/connections", dependencies=A)
+        async def list_connections():
+            return {"connections": list(connections.all().values())}
+
+
+        @app.put("/api/connections/{cid}", dependencies=A)
+        async def put_connection(cid: str, body: ConnIn):
+            try:
+                return connections.put(cid, body.model_dump())
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from e
+
+
+        @app.delete("/api/connections/{cid}", dependencies=A)
+        async def delete_connection(cid: str):
+            used = [a["name"] for a in agents.all().values() if a["connection"] == cid]
+            if used:
+                raise HTTPException(409, f"used by agent(s): {', '.join(used)}")
+            if not connections.delete(cid):
+                raise HTTPException(404, "no such connection")
+            return {"deleted": cid}
+
+
+        @app.get("/api/connections/{cid}/models", dependencies=A)
+        async def connection_models(cid: str):
+            """Models the endpoint reports, plus model IDs entered by hand."""
+            c = _conn(cid)
+            found, error = [], None
+            try:
+                found = await provider_for(c).list_models()
+            except (ProviderError, httpx.HTTPError) as e:
+                error = str(e) or type(e).__name__
+            ids = {m["id"] for m in found}
+            manual = [{"id": m, "capabilities": [], "manual": True} for m in c["models"] if m not in ids]
+            return {"models": manual + found, "error": error}
+
+
+        class ModelIn(BaseModel):
+            model: str
+
+
+        @app.post("/api/connections/{cid}/models", dependencies=A)
+        async def add_model(cid: str, body: ModelIn):
+            c = _conn(cid)
+            if not body.model.strip():
+                raise HTTPException(400, "model is empty")
+            connections.set_models(cid, c["models"] + [body.model.strip()])
+            return {"ok": True}
+
+
+        @app.delete("/api/connections/{cid}/models/{model:path}", dependencies=A)
+        async def remove_model(cid: str, model: str):
+            """Removes a hand-entered model; for Ollama also deletes the downloaded model."""
+            c = _conn(cid)
+            if model in c["models"]:
+                connections.set_models(cid, [m for m in c["models"] if m != model])
+            if c["type"] == "ollama":
+                async with httpx.AsyncClient(timeout=60) as cl:
+                    r = await cl.request("DELETE", f"{c['base_url'].rstrip('/')}/api/delete", json={"model": model})
+                    if r.status_code not in (200, 404):
+                        raise HTTPException(r.status_code, r.text)
+            return {"ok": True}
+
+
+        def _pull_error(msg: str, model: str = "") -> str:
+            """Turn Ollama's pull errors into something a user can act on."""
+            try:
+                msg = json.loads(msg).get("error", msg)
+            except (ValueError, AttributeError):
+                pass
+            low = msg.lower()
+            if "<html" in low or "<!doctype" in low:
+                return "The server answered with a web page instead of a download. Check the model name and the connection's URL."
+            is_hf = "hf.co/" in model or "huggingface.co/" in model
+            if not is_hf and ("file does not exist" in low or "not found" in low):
+                return f"{model} isn't in the Ollama library. Check the name at ollama.com/library."
+            if "realm host" in low or "file does not exist" in low or "not found" in low:
+                return ("Model not found. For Hugging Face use hf.co/<user>/<repo>:<quant> for a public repo that has .gguf files "
+                        "(usually named …-GGUF). Private and gated repos (e.g. meta-llama, google) can't be downloaded this way: "
+                        "download the .gguf in your browser, put it in the models folder and use Import.")
+            if "not a valid quantization" in low:
+                return "That quantization isn't in the repo. Use one listed in the repo's Files tab, e.g. :Q4_K_M, or leave it off."
+            if "invalid model name" in low:
+                return "Invalid model name. Use hf.co/<user>/<repo>:<quant>, not a link to a single file."
+            return msg[:300]
+
+
+        @app.post("/api/connections/{cid}/pull", dependencies=A)
+        async def pull_model(cid: str, body: ModelIn):
+            """Download a model into Ollama, e.g. gemma4, qwen3:8b, hf.co/<user>/<repo>:Q4_K_M. Streams progress."""
+            c = _conn(cid)
+            if c["type"] != "ollama":
+                raise HTTPException(400, "downloads are only for Ollama connections")
+
+            async def gen():
+                try:
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=15)) as cl:
+                        async with cl.stream("POST", f"{c['base_url'].rstrip('/')}/api/pull",
+                                             json={"model": body.model.strip(), "stream": True}) as r:
+                            if "html" in r.headers.get("content-type", ""):
+                                yield json.dumps({"error": f"{c['base_url']} is not an Ollama server (it answered with a web page). "
+                                                  "Check this connection's API type and URL under Edit."}) + "\n"
+                                return
+                            if r.status_code >= 400:
+                                yield json.dumps({"error": _pull_error((await r.aread()).decode(errors="replace"), body.model)}) + "\n"
+                                return
+                            async for line in r.aiter_lines():
+                                if not line.strip():
+                                    continue
+                                try:
+                                    d = json.loads(line)
+                                except ValueError:
+                                    yield json.dumps({"error": _pull_error(line, body.model)}) + "\n"
+                                    return
+                                if d.get("error"):
+                                    d["error"] = _pull_error(d["error"], body.model)
+                                yield json.dumps(d) + "\n"
+                except httpx.HTTPError as e:
+                    yield json.dumps({"error": f"Ollama unreachable: {e}"}) + "\n"
+                engine._caps.clear()
+
+            return ndjson(gen())
+
+
+        @app.get("/api/local-models", dependencies=A)
+        async def local_model_files():
+            """GGUF files dropped into the ./models folder."""
+            files = []
+            if MODELS_DIR.exists():
+                for f in sorted(MODELS_DIR.rglob("*.gguf")):
+                    files.append({"file": str(f.relative_to(MODELS_DIR)).replace("\\", "/"), "size": f.stat().st_size})
+            return {"files": files}
+
+
+        class ImportIn(BaseModel):
+            file: str
+            name: str
+
+
+        @app.post("/api/connections/{cid}/import", dependencies=A)
+        async def import_gguf(cid: str, body: ImportIn):
+            """Import a GGUF file from ./models into Ollama. Streams progress."""
+            c = _conn(cid)
+            if c["type"] != "ollama":
+                raise HTTPException(400, "imports are only for Ollama connections")
+            path = (MODELS_DIR / body.file).resolve()
+            if MODELS_DIR.resolve() not in path.parents or not path.is_file():
+                raise HTTPException(404, "file not found in the models folder")
+            base = c["base_url"].rstrip("/")
+            size = path.stat().st_size
+
+            def line(**d):
+                return json.dumps(d) + "\n"
+
+            async def gen():
+                h = hashlib.sha256()
+                done = 0
+                with path.open("rb") as f:
+                    while chunk := await asyncio.to_thread(f.read, 16 << 20):
+                        h.update(chunk)
+                        done += len(chunk)
+                        yield line(status="checking file", total=size, completed=done)
+                digest = "sha256:" + h.hexdigest()
+                async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=15)) as cl:
+                    head = await cl.head(f"{base}/api/blobs/{digest}")
+                    if head.status_code != 200:
+                        progress = {"n": 0}
+
+                        async def body_iter():
+                            with path.open("rb") as f:
+                                while chunk := await asyncio.to_thread(f.read, 16 << 20):
+                                    progress["n"] += len(chunk)
+                                    yield chunk
+
+                        upload = asyncio.create_task(cl.post(f"{base}/api/blobs/{digest}", content=body_iter(),
+                                                             headers={"Content-Length": str(size)}))
+                        while not upload.done():
+                            yield line(status="copying into Ollama", total=size, completed=progress["n"])
+                            await asyncio.sleep(1)
+                        r = upload.result()
+                        if r.status_code >= 400:
+                            yield line(error=f"upload failed: {r.text[:300]}")
+                            return
+                    async with cl.stream("POST", f"{base}/api/create",
+                                         json={"model": body.name.strip(), "files": {path.name: digest}, "stream": True}) as r:
+                        async for l in r.aiter_lines():
+                            if l.strip():
+                                yield l + "\n"
+                engine._caps.clear()
+
+            return ndjson(gen())
+
+
+        # ===================================================================== agents
+        class AgentIn(BaseModel):
+            name: str
+            description: str = ""
+            connection: str
+            model: str
+            system_prompt: str = ""
+            temperature: float | None = None
+            context_length: int = 16384
+            max_tokens: int = 16000
+            thinking: str = "auto"
+            effort: str = "high"
+            max_steps: int = 40
+            tools: list[str] = Field(default_factory=lambda: list(AGENT_DEFAULTS["tools"]))
+            delegates: list[str] = Field(default_factory=list)
+            color: str = "#4c6ef5"
+
+
+        @app.get("/api/agents", dependencies=A)
+        async def list_agents():
+            return {"agents": list(agents.all().values())}
+
+
+        @app.put("/api/agents/{name}", dependencies=A)
+        async def put_agent(name: str, body: AgentIn):
+            if body.name != name:
+                raise HTTPException(400, "name in path and body differ")
+            if not connections.get(body.connection):
+                raise HTTPException(400, f"no connection '{body.connection}'")
+            try:
+                return agents.put(body.model_dump())
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from e
+
+
+        @app.delete("/api/agents/{name}", dependencies=A)
+        async def delete_agent(name: str):
+            if not agents.delete(name):
+                raise HTTPException(404, "no such agent")
+            return {"deleted": name}
+
+
+        # ===================================================================== chats
+        class ChatIn(BaseModel):
+            agent: str
+            title: str = ""
+
+
+        class ChatPatch(BaseModel):
+            agent: str | None = None
+            title: str | None = None
+
+
+        class MessageIn(BaseModel):
+            text: str
+            attachments: list[str] = Field(default_factory=list)
+
+
+        def _chat(cid: str):
+            c = chats.get(cid)
+            if not c:
+                raise HTTPException(404, "no such chat")
+            return c
+
+
+        @app.get("/api/chats", dependencies=A)
+        async def list_chats():
+            return {"chats": chats.list()}
+
+
+        @app.post("/api/chats", dependencies=A)
+        async def create_chat(body: ChatIn):
+            if not agents.get(body.agent):
+                raise HTTPException(404, "no such agent")
+            return chats.create(body.agent, body.title).meta
+
+
+        @app.get("/api/chats/{cid}", dependencies=A)
+        async def get_chat(cid: str):
+            c = _chat(cid)
+            return {**c.meta, "events": c.events}
+
+
+        @app.patch("/api/chats/{cid}", dependencies=A)
+        async def patch_chat(cid: str, body: ChatPatch):
+            c = _chat(cid)
+            if body.agent:
+                if not agents.get(body.agent):
+                    raise HTTPException(404, "no such agent")
+                c.meta["agent"] = body.agent
+            if body.title:
+                c.meta["title"] = body.title[:120]
+            c.save()
+            return c.meta
+
+
+        @app.delete("/api/chats/{cid}", dependencies=A)
+        async def delete_chat(cid: str):
+            if not chats.delete(cid):
+                raise HTTPException(404, "no such chat")
+            return {"deleted": cid}
+
+
+        def _start_turn(c, text: str, attachments: list[str]):
+            if c.busy:
+                raise HTTPException(409, "this chat is still working; stop it or wait")
+            if not text.strip():
+                raise HTTPException(400, "message is empty")
+            c.task = asyncio.create_task(engine.chat_turn(c, text, attachments))
+
+
+        @app.post("/api/chats/{cid}/messages", dependencies=A)
+        async def send_message(cid: str, body: MessageIn):
+            c = _chat(cid)
+            _start_turn(c, body.text, body.attachments)
+            return {"ok": True}
+
+
+        @app.post("/api/chats/{cid}/stop", dependencies=A)
+        async def stop_chat(cid: str):
+            c = _chat(cid)
+            if c.busy:
+                c.task.cancel()
+                return {"stopped": True}
+            return {"stopped": False}
+
+
+        @app.get("/api/chats/{cid}/events", dependencies=A)
+        async def chat_events(cid: str, request: Request):
+            """Server-sent events: the chat so far, any half-finished streaming text, then live updates."""
+            c = _chat(cid)
+            queue: asyncio.Queue = asyncio.Queue()
+            backlog, partials = list(c.events), [dict(p) for p in c.partials.values()]
+            c.subscribers.add(queue)
+
+            async def gen():
+                try:
+                    yield f"data: {json.dumps({'type': 'status', 'status': c.meta['status'], 'meta': c.meta})}\n\n"
+                    for ev in backlog:
+                        yield f"data: {json.dumps(ev)}\n\n"
+                    for p in partials:
+                        yield f"data: {json.dumps(p)}\n\n"
+                    yield f"data: {json.dumps({'type': 'synced'})}\n\n"
+                    while True:
+                        try:
+                            ev = await asyncio.wait_for(queue.get(), timeout=15)
+                        except asyncio.TimeoutError:
+                            if await request.is_disconnected():
+                                return
+                            yield ": ping\n\n"
+                            continue
+                        if ev.get("seq") is not None and ev["seq"] < len(backlog):
+                            continue
+                        yield f"data: {json.dumps(ev)}\n\n"
+                finally:
+                    c.subscribers.discard(queue)
+
+            return StreamingResponse(gen(), media_type="text/event-stream",
+                                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+        # ===================================================================== one-call API for other projects
+        class RunIn(BaseModel):
+            agent: str
+            task: str
+            wait: bool = True
+            chat_id: str | None = None   # continue an existing chat
+
+
+        @app.post("/api/run", dependencies=A)
+        async def run(body: RunIn):
+            """Send a task to an agent. Returns the agent's answer (wait=true) or the chat id to follow."""
+            if body.chat_id:
+                c = _chat(body.chat_id)
+            else:
+                if not agents.get(body.agent):
+                    raise HTTPException(404, "no such agent")
+                c = chats.create(body.agent)
+            _start_turn(c, body.task, [])
+            if body.wait:
+                await asyncio.wait({c.task})
+                answer = next((e["text"] for e in reversed(c.events) if e["type"] == "text"), None)
+                errors = [e["message"] for e in c.events if e["type"] == "notice" and e.get("level") == "error"]
+                return {"chat_id": c.id, "status": c.meta["status"], "answer": answer, "errors": errors, "usage": c.meta["usage"]}
+            return {"chat_id": c.id, "status": "running"}
+
+
+        # ===================================================================== workspace files
+        async def _proxy_error(r: httpx.Response):
+            if r.status_code >= 400:
+                try:
+                    detail = r.json().get("detail", r.text)
+                except ValueError:
+                    detail = r.text
+                raise HTTPException(r.status_code, detail)
+
+
+        @app.get("/api/files", dependencies=A)
+        async def list_files(path: str = "."):
+            r = await sandbox.post("/list", json={"path": path})
+            await _proxy_error(r)
+            return r.json()
+
+
+        @app.get("/api/files/raw", dependencies=A)
+        async def download(path: str):
+            r = await sandbox.send(sandbox.build_request("GET", "/raw", params={"path": path}), stream=True)
+            if r.status_code >= 400:
+                await r.aread()
+                await r.aclose()
+                await _proxy_error(r)
+            headers = {k: v for k, v in r.headers.items() if k.lower() in ("content-type", "content-length")}
+            return StreamingResponse(r.aiter_bytes(), headers=headers, background=BackgroundTask(r.aclose))
+
+
+        @app.post("/api/files/upload", dependencies=A)
+        async def upload(path: str = Form("inputs"), file: UploadFile = File(...)):
+            r = await sandbox.post("/upload", data={"path": path},
+                                   files={"file": (file.filename, file.file, file.content_type or "application/octet-stream")})
+            await _proxy_error(r)
+            return r.json()
+        __MAIN_PY__
+
+        COPY <<'__ENGINE_PY__' /app/engine.py
+        """Agent engine: runs an agent's think -> act loop on any provider, executes tools in the sandbox,
+        lets agents delegate to other agents, and reports every step to the chat as events."""
+        import asyncio
+        import json
+        import os
+        import time
+        import uuid
+
+        import httpx
+
+        from providers import ProviderError, provider_for
+        from store import Agents, Chat, Connections
+
+        SANDBOX_URL = os.environ.get("SANDBOX_URL", "http://sandbox:8000")
+        MAX_DEPTH = 4
+        MAX_TOOL_TEXT = 30_000
+
+        sandbox = httpx.AsyncClient(base_url=SANDBOX_URL, timeout=httpx.Timeout(3700, connect=10))
+
+        BASE_SYSTEM = """You are "{name}", an AI agent. {description}
+
+        You work in an isolated Linux sandbox (Debian, Python 3.12, Node 22, git, ImageMagick, ffmpeg, OpenCV,
+        Pillow, scikit-image, numpy, pandas, matplotlib; add more with `pip install --user`).
+        /workspace is a folder shared with the user. Relative paths are relative to /workspace.
+        Keep it tidy: inputs in inputs/, results in outputs/, reusable code in scripts/.
+
+        Do the work with your tools rather than describing it: write code to files, run it, read the output,
+        fix problems, and check results before you report them. Never claim you ran something you did not run.
+        Commands time out (default 120 s, max 3600 s); start long-running processes with nohup and log to a file.
+        When finished, answer the user directly and briefly: what you did, where the results are, what failed."""
+
+        NO_TOOLS_NOTE = """
+        NOTE: your model cannot call tools, so you cannot run commands or touch files. Answer from knowledge
+        only and say so if the user asks you to do something that needs tools."""
+
+        DELEGATE_NOTE = """
+        You can hand work to these agents with the delegate tool. Call it several times in one reply to run
+        them in parallel. They share /workspace with you but not this conversation, so give each a complete,
+        self-contained task:
+        {roster}"""
+
+        TOOL_DEFS = {
+            "run_command": [{
+                "name": "run_command",
+                "description": "Run a bash command in the sandbox (working directory /workspace). Returns the combined output and exit code.",
+                "input_schema": {"type": "object", "properties": {
+                    "command": {"type": "string", "description": "Bash command or script."},
+                    "timeout_seconds": {"type": "integer", "description": "Max seconds, default 120, max 3600."}},
+                    "required": ["command"]},
+            }],
+            "files": [
+                {"name": "write_file", "description": "Create or overwrite a text file in /workspace (folders are created).",
+                 "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                                  "required": ["path", "content"]}},
+                {"name": "read_file", "description": "Read a text file from /workspace.",
+                 "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}},
+                {"name": "list_files", "description": "List a folder in /workspace.",
+                 "input_schema": {"type": "object", "properties": {"path": {"type": "string", "description": "Default ."}}}},
+            ],
+            "view_image": [{
+                "name": "view_image", "description": "Look at an image file from /workspace (needs a vision-capable model).",
+                "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            }],
+        }
+
+
+        def clip(s: str, n: int = MAX_TOOL_TEXT) -> str:
+            return s if len(s) <= n else s[: n // 2] + f"\n... [{len(s) - n} characters cut] ...\n" + s[-n // 2:]
+
+
+        def check_input(schema: dict, data) -> str | None:
+            if not isinstance(data, dict):
+                return "arguments must be a JSON object"
+            if "_invalid_json" in data:
+                return "arguments were not valid JSON"
+            props = schema.get("properties", {})
+            for key in schema.get("required", []):
+                if key not in data:
+                    return f"missing required argument '{key}'"
+            for key, val in data.items():
+                spec = props.get(key, {})
+                if spec.get("type") == "string" and not isinstance(val, str):
+                    return f"'{key}' must be a string"
+                if spec.get("type") == "integer":
+                    if isinstance(val, str) and val.isdigit():
+                        data[key] = int(val)
+                    elif not isinstance(val, int) or isinstance(val, bool):
+                        return f"'{key}' must be an integer"
+                if "enum" in spec and val not in spec["enum"]:
+                    return f"'{key}' must be one of {spec['enum']}"
+            return None
+
+
+        async def sandbox_call(path: str, payload: dict) -> dict:
+            r = await sandbox.post(path, json=payload)
+            if r.status_code >= 400:
+                try:
+                    detail = r.json().get("detail", r.text)
+                except ValueError:
+                    detail = r.text
+                raise RuntimeError(str(detail))
+            return r.json()
+
+
+        class Engine:
+            def __init__(self, agents: Agents, connections: Connections):
+                self.agents = agents
+                self.connections = connections
+                self._caps: dict[tuple, list] = {}
+
+            # ------------------------------------------------------------------ chat turn
+            async def chat_turn(self, chat: Chat, text: str, attachments: list[str]):
+                content = text
+                if attachments:
+                    content += "\n\nAttached files (in /workspace): " + ", ".join(attachments)
+                chat.messages.append({"role": "user", "content": content})
+                chat.emit("user", text=text, attachments=attachments)
+                if chat.meta["title"] == "New chat":
+                    chat.meta["title"] = (text.strip().splitlines() or ["Chat"])[0][:70]
+                chat.set_status("running")
+                status = "idle"
+                try:
+                    await self.run_agent(chat, chat.meta["agent"], chat.messages, parent_run=None, parent_call=None, depth=0)
+                except asyncio.CancelledError:
+                    status = "stopped"
+                    chat.emit("notice", run=None, level="warn", message="Stopped by user.")
+                except Exception as e:  # noqa: BLE001
+                    status = "error"
+                    chat.emit("notice", run=None, level="error", message=f"{type(e).__name__}: {e}")
+                finally:
+                    chat.partials.clear()
+                    chat.emit("turn_end", status=status)
+                    chat.set_status(status)
+
+            # ------------------------------------------------------------------ one agent run
+            async def run_agent(self, chat: Chat, agent_name: str, messages: list, parent_run, parent_call, depth: int) -> str:
+                agent = self.agents.get(agent_name)
+                if not agent:
+                    raise RuntimeError(f"agent '{agent_name}' does not exist")
+                conn = self.connections.get(agent["connection"])
+                if not conn:
+                    raise RuntimeError(f"agent '{agent_name}' uses connection '{agent['connection']}', which does not exist")
+                provider = provider_for(conn)
+                run = "run_" + uuid.uuid4().hex[:10]
+                chat.emit("agent_start", run=run, parent_run=parent_run, parent_call=parent_call, agent=agent["name"],
+                          model=agent["model"], connection=conn["name"], color=agent["color"],
+                          task=messages[-1]["content"] if parent_run else None)
+
+                opts = {k: agent[k] for k in ("max_tokens", "temperature", "context_length", "thinking", "effort")}
+                usage = {"input_tokens": 0, "output_tokens": 0}
+                result, status, error = "", "done", None
+
+                try:
+                    tools, notes = await self._tools_for(agent, conn, depth)
+                    for n in notes:
+                        chat.emit("notice", run=run, level="warn", message=n)
+                    system = self._system(agent, tools, depth)
+                    schemas = {t["name"]: t["input_schema"] for t in tools}
+                    for step in range(1, agent["max_steps"] + 1):
+                        chat.emit("step", run=run, step=step)
+                        tkey, xkey = f"{run}:{step}:think", f"{run}:{step}:text"
+                        turn = None
+                        async for kind, payload in provider.stream(agent["model"], system, messages, tools, opts):
+                            if kind == "thinking":
+                                chat.delta("thinking_delta", tkey, payload, run=run)
+                            elif kind == "text":
+                                chat.delta("text_delta", xkey, payload, run=run)
+                            elif kind == "done":
+                                turn = payload
+                        usage["input_tokens"] += turn.input_tokens
+                        usage["output_tokens"] += turn.output_tokens
+                        chat.meta["usage"]["input_tokens"] += turn.input_tokens
+                        chat.meta["usage"]["output_tokens"] += turn.output_tokens
+
+                        messages.append({"role": "assistant", "content": turn.text, "thinking": turn.thinking,
+                                         "tool_calls": turn.tool_calls, "raw": turn.raw})
+                        chat.save()
+                        if turn.thinking.strip():
+                            chat.emit("thinking", run=run, step=step, text=turn.thinking.strip())
+                        chat.clear_partial(tkey)
+                        if turn.text.strip():
+                            result = turn.text.strip()
+                            chat.emit("text", run=run, step=step, text=result)
+                        chat.clear_partial(xkey)
+
+                        if turn.stop == "refusal":
+                            raise RuntimeError("the model declined this request")
+                        if not turn.tool_calls:
+                            if turn.stop == "max_tokens":
+                                chat.emit("notice", run=run, level="warn",
+                                          message="The reply hit the max-tokens limit. Raise it in the agent's settings if this repeats.")
+                            break
+                        results = await asyncio.gather(*(self._tool(chat, run, agent, call, schemas, turn.stop, depth)
+                                                         for call in turn.tool_calls))
+                        messages.extend(results)
+                        chat.save()
+                    else:
+                        chat.emit("notice", run=run, level="warn", message=f"Stopped after {agent['max_steps']} steps (the agent's limit).")
+                    if not result:
+                        result = "(The agent finished without a written answer.)"
+                except asyncio.CancelledError:
+                    status, error = "stopped", "stopped"
+                    raise
+                except (ProviderError, httpx.HTTPError) as e:
+                    status, error = "error", f"{agent['model']}: {e}"
+                    raise RuntimeError(error) from e
+                except Exception as e:  # noqa: BLE001
+                    status, error = "error", str(e)
+                    raise
+                finally:
+                    chat.emit("agent_end", run=run, status=status, result=result, error=error, usage=usage)
+                return result
+
+            # ------------------------------------------------------------------ helpers
+            async def _caps_for(self, conn: dict, model: str) -> list | None:
+                """Ollama reports what a model can do; other providers: unknown (None)."""
+                if conn["type"] != "ollama":
+                    return None
+                key = (conn["base_url"], model)
+                if key not in self._caps:
+                    try:
+                        async with httpx.AsyncClient(timeout=15) as c:
+                            r = await c.post(f"{conn['base_url'].rstrip('/')}/api/show", json={"model": model})
+                        if r.status_code == 404:
+                            raise RuntimeError(f"Ollama has no model '{model}'. Download it on the Models page.")
+                        r.raise_for_status()
+                        self._caps[key] = r.json().get("capabilities", [])
+                    except httpx.HTTPError:
+                        return None
+                return self._caps[key]
+
+            async def _tools_for(self, agent: dict, conn: dict, depth: int) -> tuple[list, list]:
+                notes = []
+                tools = [t for group in agent["tools"] if group in TOOL_DEFS for t in TOOL_DEFS[group]]
+                delegates = [a for a in self._delegates(agent)] if "delegate" in agent["tools"] and depth < MAX_DEPTH else []
+                if delegates:
+                    tools.append({"name": "delegate", "description": "Give a task to another agent and wait for its report.",
+                                  "input_schema": {"type": "object", "properties": {
+                                      "agent": {"type": "string", "enum": [a["name"] for a in delegates]},
+                                      "task": {"type": "string", "description": "Complete, self-contained instructions."}},
+                                      "required": ["agent", "task"]}})
+                caps = await self._caps_for(conn, agent["model"])
+                if caps is not None:
+                    if tools and "tools" not in caps:
+                        notes.append(f"{agent['model']} can't call tools, so {agent['name']} can only chat (no commands, files or delegation). "
+                                     "Pick a model with the 'tools' badge on the Models page.")
+                        tools = []
+                    elif "vision" not in caps:
+                        tools = [t for t in tools if t["name"] != "view_image"]
+                return tools, notes
+
+            def _delegates(self, agent: dict) -> list[dict]:
+                all_agents = self.agents.all()
+                return [all_agents[n] for n in agent["delegates"] if n in all_agents]
+
+            def _system(self, agent: dict, tools: list, depth: int) -> str:
+                text = BASE_SYSTEM.format(name=agent["name"], description=agent["description"])
+                if not tools:
+                    text += NO_TOOLS_NOTE
+                if agent["system_prompt"].strip():
+                    text += "\n\n" + agent["system_prompt"].strip()
+                names = {t["name"] for t in tools}
+                if "delegate" in names:
+                    roster = "\n".join(f"- {a['name']}: {a['description']}" for a in self._delegates(agent))
+                    text += DELEGATE_NOTE.format(roster=roster)
+                return text
+
+            async def _tool(self, chat: Chat, run: str, agent: dict, call: dict, schemas: dict, stop: str, depth: int) -> dict:
+                cid, name, args = call["id"], call["name"], call["arguments"]
+                chat.emit("tool_start", run=run, call=cid, name=name, input=args)
+                started = time.monotonic()
+                out = {"role": "tool", "tool_call_id": cid, "name": name, "content": ""}
+                info = {"ok": True, "exit_code": None, "images": []}
+                try:
+                    if stop == "max_tokens":
+                        raise RuntimeError("this call was cut off by the max-tokens limit; make it shorter (e.g. split big files)")
+                    if name not in schemas:
+                        raise RuntimeError(f"unknown tool '{name}'")
+                    problem = check_input(schemas[name], args)
+                    if problem:
+                        raise RuntimeError(f"invalid arguments: {problem}")
+                    out["content"] = await self._dispatch(chat, run, cid, name, args, out, info, depth)
+                except asyncio.CancelledError:
+                    chat.emit("tool_end", run=run, call=cid, name=name, ok=False, output="stopped", exit_code=None,
+                              duration=round(time.monotonic() - started, 1), images=[])
+                    raise
+                except Exception as e:  # noqa: BLE001 - errors go back to the model so it can recover
+                    info["ok"] = False
+                    out["content"] = f"Error: {e}"
+                    out["is_error"] = True
+                chat.clear_partial(cid)
+                chat.emit("tool_end", run=run, call=cid, name=name, ok=info["ok"], output=clip(out["content"], 20000),
+                          exit_code=info["exit_code"], duration=round(time.monotonic() - started, 1), images=info["images"])
+                return out
+
+            async def _dispatch(self, chat: Chat, run: str, cid: str, name: str, args: dict, out: dict, info: dict, depth: int) -> str:
+                if name == "run_command":
+                    collected = []
+                    code, timed_out = None, False
+                    async with sandbox.stream("POST", "/exec_stream", json={"command": args["command"],
+                                                                             "timeout": args.get("timeout_seconds", 120)}) as r:
+                        if r.status_code >= 400:
+                            raise RuntimeError((await r.aread()).decode(errors="replace")[:500])
+                        async for line in r.aiter_lines():
+                            if not line.strip():
+                                continue
+                            msg = json.loads(line)
+                            if "out" in msg:
+                                collected.append(msg["out"])
+                                chat.delta("tool_output", cid, msg["out"], run=run, call=cid)
+                            else:
+                                code, timed_out = msg.get("exit_code"), msg.get("timed_out")
+                    info["exit_code"] = code
+                    info["ok"] = code == 0
+                    text = clip("".join(collected))
+                    head = f"exit code {code}" + (" (timed out)" if timed_out else "")
+                    return f"{head}\n{text}" if text else head
+                if name == "write_file":
+                    r = await sandbox_call("/write", {"path": args["path"], "content": args["content"]})
+                    return f"Wrote {r['written']} ({r['bytes']} bytes)."
+                if name == "read_file":
+                    return (await sandbox_call("/read", {"path": args["path"]}))["content"]
+                if name == "list_files":
+                    r = await sandbox_call("/list", {"path": args.get("path") or "."})
+                    lines = [f"{'dir ' if i['dir'] else 'file'} {i['size']:>10}  {i['name']}" for i in r["items"]]
+                    return f"{r['path']}:\n" + ("\n".join(lines) or "(empty)")
+                if name == "view_image":
+                    r = await sandbox_call("/image", {"path": args["path"]})
+                    out["images"] = [{"media_type": r["media_type"], "data": r["data"]}]
+                    info["images"] = [args["path"]]
+                    return f"Image {args['path']} ({r['original_size'][0]}x{r['original_size'][1]} px) is attached."
+                if name == "delegate":
+                    return await self.run_agent(chat, args["agent"], [{"role": "user", "content": args["task"]}],
+                                                parent_run=run, parent_call=cid, depth=depth + 1)
+                raise RuntimeError(f"unknown tool '{name}'")
+        __ENGINE_PY__
+
+        COPY <<'__PROVIDERS_PY__' /app/providers.py
+        """Model providers. Each turns the portal's neutral message list into one provider's API call,
+        streams back ("thinking", text) / ("text", text) events, and finishes with a Turn.
+
+        Neutral messages:
+          {"role": "user", "content": str, "images": [{"media_type", "data"}]}
+          {"role": "assistant", "content": str, "thinking": str, "tool_calls": [{"id", "name", "arguments"}],
+           "raw": {"provider": "anthropic", "content": [...]}}     # exact blocks, replayed unchanged
+          {"role": "tool", "tool_call_id", "name", "content": str, "images": [...]}
+        """
+        import json
+        import uuid
+        from dataclasses import dataclass, field
+
+        import anthropic
+        import httpx
+
+        TIMEOUT = httpx.Timeout(1800, connect=15)
+
+
+        @dataclass
+        class Turn:
+            text: str = ""
+            thinking: str = ""
+            tool_calls: list = field(default_factory=list)
+            stop: str = ""
+            input_tokens: int = 0
+            output_tokens: int = 0
+            raw: dict | None = None
+
+
+        class ProviderError(Exception):
+            pass
+
+
+        def new_id() -> str:
+            return "call_" + uuid.uuid4().hex[:12]
+
+
+        async def _raise_for(r: httpx.Response, what: str):
+            if r.status_code >= 400:
+                body = (await r.aread()).decode(errors="replace")
+                try:
+                    j = json.loads(body)
+                    body = j.get("error", j)
+                    if isinstance(body, dict):
+                        body = body.get("message", body)
+                except ValueError:
+                    pass
+                raise ProviderError(f"{what} returned {r.status_code}: {str(body)[:500]}")
+
+
+        # ===================================================================== Ollama (native API)
+        class Ollama:
+            def __init__(self, conn: dict):
+                self.base = conn["base_url"].rstrip("/")
+                self.headers = {"Authorization": f"Bearer {conn['api_key']}"} if conn.get("api_key") else {}
+
+            def _messages(self, system: str, msgs: list) -> list:
+                out = [{"role": "system", "content": system}] if system else []
+                for m in msgs:
+                    if m["role"] == "user":
+                        d = {"role": "user", "content": m["content"]}
+                        if m.get("images"):
+                            d["images"] = [i["data"] for i in m["images"]]
+                        out.append(d)
+                    elif m["role"] == "assistant":
+                        d = {"role": "assistant", "content": m.get("content", "")}
+                        if m.get("tool_calls"):
+                            d["tool_calls"] = [{"function": {"name": c["name"], "arguments": c["arguments"]}} for c in m["tool_calls"]]
+                        out.append(d)
+                    elif m["role"] == "tool":
+                        d = {"role": "tool", "content": m["content"], "tool_name": m["name"]}
+                        if m.get("images"):
+                            d["images"] = [i["data"] for i in m["images"]]
+                        out.append(d)
+                return out
+
+            async def stream(self, model: str, system: str, msgs: list, tools: list, opts: dict):
+                options = {"num_predict": opts.get("max_tokens", 16000)}
+                if opts.get("context_length"):
+                    options["num_ctx"] = opts["context_length"]
+                if opts.get("temperature") is not None:
+                    options["temperature"] = opts["temperature"]
+                body = {"model": model, "messages": self._messages(system, msgs), "stream": True, "options": options}
+                if tools:
+                    body["tools"] = [{"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                                                       "parameters": t["input_schema"]}} for t in tools]
+                if opts.get("thinking") in ("on", "off"):
+                    body["think"] = opts["thinking"] == "on"
+                turn = Turn()
+                async with httpx.AsyncClient(timeout=TIMEOUT, headers=self.headers) as c:
+                    async with c.stream("POST", f"{self.base}/api/chat", json=body) as r:
+                        await _raise_for(r, f"Ollama ({model})")
+                        async for line in r.aiter_lines():
+                            if not line.strip():
+                                continue
+                            chunk = json.loads(line)
+                            if chunk.get("error"):
+                                raise ProviderError(f"Ollama: {chunk['error']}")
+                            msg = chunk.get("message") or {}
+                            if msg.get("thinking"):
+                                turn.thinking += msg["thinking"]
+                                yield "thinking", msg["thinking"]
+                            if msg.get("content"):
+                                turn.text += msg["content"]
+                                yield "text", msg["content"]
+                            for tc in msg.get("tool_calls") or []:
+                                fn = tc.get("function", {})
+                                args = fn.get("arguments", {})
+                                if isinstance(args, str):
+                                    try:
+                                        args = json.loads(args)
+                                    except ValueError:
+                                        args = {"_invalid_json": args}
+                                turn.tool_calls.append({"id": tc.get("id") or new_id(), "name": fn.get("name", ""), "arguments": args})
+                            if chunk.get("done"):
+                                turn.stop = chunk.get("done_reason", "stop")
+                                turn.input_tokens = chunk.get("prompt_eval_count", 0) or 0
+                                turn.output_tokens = chunk.get("eval_count", 0) or 0
+                yield "done", turn
+
+            async def list_models(self) -> list[dict]:
+                async with httpx.AsyncClient(timeout=20, headers=self.headers) as c:
+                    r = await c.get(f"{self.base}/api/tags")
+                    await _raise_for(r, "Ollama")
+                    models = []
+                    for m in r.json().get("models", []):
+                        caps = []
+                        try:
+                            s = await c.post(f"{self.base}/api/show", json={"model": m["name"]})
+                            if s.status_code == 200:
+                                caps = s.json().get("capabilities", [])
+                        except httpx.HTTPError:
+                            pass
+                        d = m.get("details", {})
+                        models.append({"id": m["name"], "size": m.get("size", 0), "params": d.get("parameter_size", ""),
+                                       "quant": d.get("quantization_level", ""), "capabilities": caps})
+                    return models
+
+
+        # ===================================================================== OpenAI-compatible
+        # Hugging Face Inference Providers / TGI, vLLM, llama.cpp server, LM Studio, OpenAI, OpenRouter, ...
+        class OpenAICompatible:
+            def __init__(self, conn: dict):
+                self.base = conn["base_url"].rstrip("/")
+                self.headers = {"Authorization": f"Bearer {conn['api_key']}"} if conn.get("api_key") else {}
+
+            def _messages(self, system: str, msgs: list) -> list:
+                out = [{"role": "system", "content": system}] if system else []
+                pending_images = []
+                for m in msgs:
+                    if m["role"] != "tool" and pending_images:
+                        out.append({"role": "user", "content": pending_images})
+                        pending_images = []
+                    if m["role"] == "user":
+                        if m.get("images"):
+                            content = [{"type": "text", "text": m["content"]}] + [
+                                {"type": "image_url", "image_url": {"url": f"data:{i['media_type']};base64,{i['data']}"}} for i in m["images"]]
+                        else:
+                            content = m["content"]
+                        out.append({"role": "user", "content": content})
+                    elif m["role"] == "assistant":
+                        d = {"role": "assistant", "content": m.get("content") or None}
+                        if m.get("tool_calls"):
+                            d["tool_calls"] = [{"id": c["id"], "type": "function",
+                                                "function": {"name": c["name"], "arguments": json.dumps(c["arguments"])}}
+                                               for c in m["tool_calls"]]
+                        out.append(d)
+                    elif m["role"] == "tool":
+                        out.append({"role": "tool", "tool_call_id": m["tool_call_id"], "content": m["content"]})
+                        # Tool messages can't carry images here; send them as a user message after the results.
+                        for i in m.get("images") or []:
+                            pending_images.append({"type": "image_url", "image_url": {"url": f"data:{i['media_type']};base64,{i['data']}"}})
+                if pending_images:
+                    out.append({"role": "user", "content": pending_images})
+                return out
+
+            async def stream(self, model: str, system: str, msgs: list, tools: list, opts: dict):
+                body = {"model": model, "messages": self._messages(system, msgs), "stream": True,
+                        "max_tokens": opts.get("max_tokens", 16000), "stream_options": {"include_usage": True}}
+                if opts.get("temperature") is not None:
+                    body["temperature"] = opts["temperature"]
+                if tools:
+                    body["tools"] = [{"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                                                       "parameters": t["input_schema"]}} for t in tools]
+                turn = Turn()
+                calls: dict[int, dict] = {}
+                async with httpx.AsyncClient(timeout=TIMEOUT, headers=self.headers) as c:
+                    async with c.stream("POST", f"{self.base}/chat/completions", json=body) as r:
+                        await _raise_for(r, f"{self.base} ({model})")
+                        async for line in r.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if data == "[DONE]":
+                                break
+                            chunk = json.loads(data)
+                            if chunk.get("error"):
+                                raise ProviderError(str(chunk["error"])[:500])
+                            if chunk.get("usage"):
+                                turn.input_tokens = chunk["usage"].get("prompt_tokens", 0) or 0
+                                turn.output_tokens = chunk["usage"].get("completion_tokens", 0) or 0
+                            for ch in chunk.get("choices") or []:
+                                delta = ch.get("delta") or {}
+                                think = delta.get("reasoning_content") or delta.get("reasoning")
+                                if think:
+                                    turn.thinking += think
+                                    yield "thinking", think
+                                if delta.get("content"):
+                                    turn.text += delta["content"]
+                                    yield "text", delta["content"]
+                                for tc in delta.get("tool_calls") or []:
+                                    slot = calls.setdefault(tc.get("index", 0), {"id": "", "name": "", "args": ""})
+                                    slot["id"] = tc.get("id") or slot["id"]
+                                    fn = tc.get("function") or {}
+                                    slot["name"] += fn.get("name") or ""
+                                    slot["args"] += fn.get("arguments") or ""
+                                if ch.get("finish_reason"):
+                                    turn.stop = ch["finish_reason"]
+                for _, s in sorted(calls.items()):
+                    try:
+                        args = json.loads(s["args"] or "{}")
+                    except ValueError:
+                        args = {"_invalid_json": s["args"]}
+                    turn.tool_calls.append({"id": s["id"] or new_id(), "name": s["name"], "arguments": args})
+                if turn.stop == "length":
+                    turn.stop = "max_tokens"
+                yield "done", turn
+
+            async def list_models(self) -> list[dict]:
+                async with httpx.AsyncClient(timeout=20, headers=self.headers) as c:
+                    r = await c.get(f"{self.base}/models")
+                    await _raise_for(r, self.base)
+                    data = r.json()
+                    items = data.get("data", data if isinstance(data, list) else [])
+                    return [{"id": m["id"], "capabilities": []} for m in items if isinstance(m, dict) and "id" in m][:500]
+
+
+        # ===================================================================== Anthropic (Claude)
+        FALLBACK_MODELS = {"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"}
+
+
+        class Anthropic:
+            def __init__(self, conn: dict):
+                kw = {"api_key": conn.get("api_key") or None, "max_retries": 3, "timeout": 1800}
+                if conn.get("base_url") and "api.anthropic.com" not in conn["base_url"]:
+                    kw["base_url"] = conn["base_url"]
+                self.client = anthropic.AsyncAnthropic(**kw)
+
+            @staticmethod
+            def _messages(msgs: list) -> list:
+                out: list = []
+                for m in msgs:
+                    if m["role"] == "user":
+                        content = [{"type": "image", "source": {"type": "base64", "media_type": i["media_type"], "data": i["data"]}}
+                                   for i in m.get("images") or []] + [{"type": "text", "text": m["content"] or "(empty)"}]
+                        out.append({"role": "user", "content": content})
+                    elif m["role"] == "assistant":
+                        raw = m.get("raw") or {}
+                        if raw.get("provider") == "anthropic":
+                            out.append({"role": "assistant", "content": raw["content"]})  # unchanged, keeps thinking valid
+                            continue
+                        blocks = [{"type": "text", "text": m["content"]}] if m.get("content") else []
+                        blocks += [{"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["arguments"]} for c in m.get("tool_calls") or []]
+                        out.append({"role": "assistant", "content": blocks or [{"type": "text", "text": "(no reply)"}]})
+                    elif m["role"] == "tool":
+                        content = [{"type": "image", "source": {"type": "base64", "media_type": i["media_type"], "data": i["data"]}}
+                                   for i in m.get("images") or []] + [{"type": "text", "text": m["content"] or "(no output)"}]
+                        block = {"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": content}
+                        if m.get("is_error"):
+                            block["is_error"] = True
+                        if out and out[-1]["role"] == "user" and out[-1]["content"] and out[-1]["content"][0].get("type") == "tool_result":
+                            out[-1]["content"].append(block)  # all results of one turn go in one message
+                        else:
+                            out.append({"role": "user", "content": [block]})
+                return out
+
+            async def stream(self, model: str, system: str, msgs: list, tools: list, opts: dict):
+                kw = dict(model=model, max_tokens=opts.get("max_tokens", 32000), system=system,
+                          messages=self._messages(msgs),
+                          thinking={"type": "adaptive", "display": "summarized"},
+                          output_config={"effort": opts.get("effort") or "high"})
+                if tools:
+                    kw["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["input_schema"]} for t in tools]
+                if model in FALLBACK_MODELS:
+                    kw["betas"] = ["server-side-fallback-2026-07-01"]
+                    kw["fallbacks"] = "default"  # if a safety classifier declines, retry on a suitable model
+                turn = Turn()
+                try:
+                    async with self.client.beta.messages.stream(**kw) as stream:
+                        async for ev in stream:
+                            if ev.type == "thinking":
+                                turn.thinking += ev.thinking
+                                yield "thinking", ev.thinking
+                            elif ev.type == "text":
+                                turn.text += ev.text
+                                yield "text", ev.text
+                        msg = await stream.get_final_message()
+                except anthropic.APIStatusError as e:
+                    raise ProviderError(f"Anthropic returned {e.status_code}: {getattr(e, 'message', e)}") from e
+                except anthropic.APIConnectionError as e:
+                    raise ProviderError(f"Could not reach Anthropic: {e}") from e
+                turn.stop = msg.stop_reason or ""
+                turn.input_tokens = msg.usage.input_tokens or 0
+                turn.output_tokens = msg.usage.output_tokens or 0
+                turn.text = "".join(b.text for b in msg.content if b.type == "text")
+                turn.tool_calls = [{"id": b.id, "name": b.name, "arguments": b.input} for b in msg.content if b.type == "tool_use"]
+                turn.raw = {"provider": "anthropic", "content": [b.to_dict() for b in msg.content]}
+                yield "done", turn
+
+            async def list_models(self) -> list[dict]:
+                try:
+                    page = await self.client.models.list(limit=100)
+                    return [{"id": m.id, "capabilities": ["tools", "thinking", "vision"]} for m in page.data]
+                except anthropic.APIError as e:
+                    raise ProviderError(f"Anthropic: {e}") from e
+
+
+        PROVIDERS = {"ollama": Ollama, "openai": OpenAICompatible, "anthropic": Anthropic}
+
+
+        def provider_for(conn: dict):
+            cls = PROVIDERS.get(conn["type"])
+            if not cls:
+                raise ProviderError(f"unknown connection type {conn['type']}")
+            return cls(conn)
+        __PROVIDERS_PY__
+
+        COPY <<'__STORE_PY__' /app/store.py
+        """Storage. Settings and chats live in DATA_DIR (a host folder); API keys in SECRETS_DIR (a Docker volume)."""
+        import asyncio
+        import json
+        import os
+        import re
+        import time
+        import uuid
+        from pathlib import Path
+
+        DATA = Path(os.environ.get("DATA_DIR", "/data"))
+        SECRETS = Path(os.environ.get("SECRETS_DIR", "/secrets"))
+        CHATS = DATA / "chats"
+        OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434")
+
+        NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$$")
+
+
+        def now() -> float:
+            return time.time()
+
+
+        def _read(path: Path, default):
+            try:
+                return json.loads(path.read_text())
+            except (OSError, ValueError):
+                return default
+
+
+        def _write(path: Path, data):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(json.dumps(data, indent=2))
+            tmp.replace(path)
+
+
+        # ===================================================================== connections (model endpoints)
+        CONN_TYPES = ("ollama", "openai", "anthropic")
+
+
+        class Connections:
+            """Where models come from. Non-secret fields in data/connections.json, keys in the secrets volume."""
+
+            def __init__(self):
+                self.file = DATA / "connections.json"
+                self.keys_file = SECRETS / "keys.json"
+                if not self.file.exists():
+                    self._seed()
+
+            def _seed(self):
+                conns = {
+                    "ollama": {"id": "ollama", "name": "Ollama (local)", "type": "ollama", "base_url": OLLAMA_URL, "models": []},
+                    "huggingface": {"id": "huggingface", "name": "Hugging Face", "type": "openai",
+                                    "base_url": "https://router.huggingface.co/v1", "models": []},
+                }
+                keys = {}
+                if os.environ.get("HF_TOKEN"):
+                    keys["huggingface"] = os.environ["HF_TOKEN"]
+                if os.environ.get("ANTHROPIC_API_KEY"):
+                    conns["anthropic"] = {"id": "anthropic", "name": "Anthropic", "type": "anthropic",
+                                          "base_url": "https://api.anthropic.com", "models": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]}
+                    keys["anthropic"] = os.environ["ANTHROPIC_API_KEY"]
+                if os.environ.get("OPENAI_API_KEY"):
+                    conns["openai"] = {"id": "openai", "name": "OpenAI", "type": "openai",
+                                       "base_url": "https://api.openai.com/v1", "models": []}
+                    keys["openai"] = os.environ["OPENAI_API_KEY"]
+                _write(self.file, conns)
+                _write(self.keys_file, keys)
+
+            def _keys(self) -> dict:
+                return _read(self.keys_file, {})
+
+            def all(self, with_keys: bool = False) -> dict:
+                conns = _read(self.file, {})
+                keys = self._keys()
+                for cid, c in conns.items():
+                    c["id"] = cid
+                    c.setdefault("models", [])
+                    c["has_key"] = bool(keys.get(cid))
+                    if with_keys:
+                        c["api_key"] = keys.get(cid, "")
+                return conns
+
+            def get(self, cid: str) -> dict | None:
+                return self.all(with_keys=True).get(cid)
+
+            def put(self, cid: str, body: dict) -> dict:
+                if not NAME_RE.match(cid):
+                    raise ValueError("id: lowercase letters, digits, - and _ only")
+                if body.get("type") not in CONN_TYPES:
+                    raise ValueError(f"type must be one of {CONN_TYPES}")
+                url = (body.get("base_url") or "").strip()
+                if not url.startswith(("http://", "https://")):
+                    raise ValueError("base URL must start with http:// or https://")
+                conns = _read(self.file, {})
+                old = conns.get(cid, {})
+                conns[cid] = {"name": (body.get("name") or cid).strip(), "type": body["type"], "base_url": url,
+                              "models": body.get("models", old.get("models", []))}
+                _write(self.file, conns)
+                if body.get("api_key") is not None:  # "" clears, missing keeps
+                    keys = self._keys()
+                    if body["api_key"]:
+                        keys[cid] = body["api_key"].strip()
+                    else:
+                        keys.pop(cid, None)
+                    _write(self.keys_file, keys)
+                return self.all()[cid]
+
+            def set_models(self, cid: str, models: list[str]):
+                conns = _read(self.file, {})
+                if cid in conns:
+                    conns[cid]["models"] = sorted(set(models))
+                    _write(self.file, conns)
+
+            def delete(self, cid: str) -> bool:
+                conns = _read(self.file, {})
+                if cid not in conns:
+                    return False
+                del conns[cid]
+                _write(self.file, conns)
+                keys = self._keys()
+                keys.pop(cid, None)
+                _write(self.keys_file, keys)
+                return True
+
+
+        # ===================================================================== agents
+        TOOL_NAMES = ["run_command", "files", "view_image", "delegate"]
+
+        AGENT_DEFAULTS = {
+            "description": "",
+            "connection": "ollama",
+            "model": "qwen3:4b",
+            "system_prompt": "",
+            "temperature": None,       # None = model default
+            "context_length": 16384,   # Ollama only
+            "max_tokens": 16000,
+            "thinking": "auto",        # auto | on | off   (Ollama); Claude always thinks adaptively
+            "effort": "high",          # Claude only: low | medium | high | xhigh | max
+            "max_steps": 40,
+            "tools": ["run_command", "files", "view_image", "delegate"],
+            "delegates": [],
+            "color": "#4c6ef5",
+        }
+
+
+        def seed_agents() -> dict:
+            return {
+                "lead": {**AGENT_DEFAULTS, "name": "lead", "color": "#4c6ef5",
+                         "description": "Plans the work, hands parts to specialist agents, checks their results and reports back.",
+                         "system_prompt": "You lead a small team. Do simple things yourself. For bigger tasks, split the work and "
+                                          "delegate parts to the right specialist (several at once if they are independent), "
+                                          "then check their results before you answer.",
+                         "delegates": ["coder", "vision"]},
+                "coder": {**AGENT_DEFAULTS, "name": "coder", "color": "#2f9e44",
+                          "description": "Writes, runs and debugs code (Python, shell, Node) in the workspace.",
+                          "system_prompt": "You are a careful engineer. Write code to files, run it, read errors, fix them, "
+                                           "and only report success once you have seen it work.",
+                          "tools": ["run_command", "files"]},
+                "vision": {**AGENT_DEFAULTS, "name": "vision", "color": "#e8590c",
+                           "description": "Looks at and processes images (OpenCV, Pillow, ImageMagick). Needs a vision-capable model.",
+                           "system_prompt": "You analyse and process images. Use view_image to look at an image yourself and code "
+                                            "to transform or measure many images.",
+                           "tools": ["run_command", "files", "view_image"]},
+            }
+
+
+        class Agents:
+            def __init__(self):
+                self.file = DATA / "agents.json"
+                current = _read(self.file, None)
+                if not isinstance(current, dict) or any("connection" not in a for a in current.values()):
+                    if self.file.exists():
+                        self.file.replace(DATA / "agents.old.json")
+                    _write(self.file, seed_agents())
+
+            def all(self) -> dict:
+                agents = _read(self.file, {})
+                return {n: {**AGENT_DEFAULTS, **a, "name": n} for n, a in agents.items()}
+
+            def get(self, name: str) -> dict | None:
+                return self.all().get(name)
+
+            def put(self, body: dict) -> dict:
+                name = body.get("name", "")
+                if not NAME_RE.match(name):
+                    raise ValueError("name: lowercase letters, digits, - and _ only (max 40)")
+                a = {**AGENT_DEFAULTS, **{k: body[k] for k in AGENT_DEFAULTS if k in body}, "name": name}
+                if not a["model"]:
+                    raise ValueError("choose a model")
+                a["max_steps"] = max(1, min(int(a["max_steps"]), 500))
+                a["max_tokens"] = max(256, min(int(a["max_tokens"]), 128000))
+                a["context_length"] = max(2048, min(int(a["context_length"] or 16384), 1_048_576))
+                if a["temperature"] not in (None, ""):
+                    a["temperature"] = max(0.0, min(float(a["temperature"]), 2.0))
+                else:
+                    a["temperature"] = None
+                a["thinking"] = a["thinking"] if a["thinking"] in ("auto", "on", "off") else "auto"
+                a["effort"] = a["effort"] if a["effort"] in ("low", "medium", "high", "xhigh", "max") else "high"
+                a["tools"] = [t for t in a["tools"] if t in TOOL_NAMES]
+                a["delegates"] = [d for d in a["delegates"] if isinstance(d, str) and d != name]
+                agents = _read(self.file, {})
+                agents[name] = a
+                _write(self.file, agents)
+                return a
+
+            def delete(self, name: str) -> bool:
+                agents = _read(self.file, {})
+                if name not in agents:
+                    return False
+                del agents[name]
+                for a in agents.values():
+                    a["delegates"] = [d for d in a.get("delegates", []) if d != name]
+                _write(self.file, agents)
+                return True
+
+
+        # ===================================================================== chats
+        class Chat:
+            """A conversation with a lead agent. Events (for the UI) go to events.jsonl; the lead's
+            message history (for the model) to messages.json. Streaming deltas are kept in `partials`
+            so a page that connects mid-answer still sees everything."""
+
+            def __init__(self, meta: dict, events: list, messages: list):
+                self.meta = meta
+                self.events = events
+                self.messages = messages
+                self.partials: dict[str, dict] = {}
+                self.subscribers: set[asyncio.Queue] = set()
+                self.task: asyncio.Task | None = None
+                self.dir = CHATS / meta["id"]
+
+            @property
+            def id(self):
+                return self.meta["id"]
+
+            @property
+            def busy(self):
+                return self.task is not None and not self.task.done()
+
+            def save(self):
+                self.meta["updated_at"] = now()
+                _write(self.dir / "chat.json", self.meta)
+                _write(self.dir / "messages.json", self.messages)
+
+            def _send(self, ev: dict):
+                for q in list(self.subscribers):
+                    q.put_nowait(ev)
+
+            def emit(self, type_: str, **data) -> dict:
+                ev = {"type": type_, "ts": now(), "seq": len(self.events), **data}
+                self.events.append(ev)
+                self.dir.mkdir(parents=True, exist_ok=True)
+                with (self.dir / "events.jsonl").open("a") as f:
+                    f.write(json.dumps(ev) + "\n")
+                self._send(ev)
+                return ev
+
+            def delta(self, kind: str, key: str, text: str, **data):
+                """Live-only streaming text (thinking / reply / command output)."""
+                p = self.partials.setdefault(key, {"type": kind, "key": key, "text": "", **data})
+                p["text"] += text
+                self._send({"type": kind, "key": key, "text": text, **data})
+
+            def clear_partial(self, key: str):
+                self.partials.pop(key, None)
+
+            def set_status(self, status: str):
+                self.meta["status"] = status
+                self.save()
+                self._send({"type": "status", "status": status, "meta": self.meta})
+
+
+        class ChatStore:
+            def __init__(self):
+                CHATS.mkdir(parents=True, exist_ok=True)
+                self.chats: dict[str, Chat] = {}
+                for d in CHATS.iterdir():
+                    meta = _read(d / "chat.json", None)
+                    if not meta:
+                        continue
+                    events = []
+                    if (d / "events.jsonl").exists():
+                        events = [json.loads(l) for l in (d / "events.jsonl").read_text().splitlines() if l.strip()]
+                    chat = Chat(meta, events, _read(d / "messages.json", []))
+                    if meta.get("status") == "running":
+                        chat.meta["status"] = "interrupted"
+                        chat.save()
+                    self.chats[chat.id] = chat
+
+            def create(self, agent: str, title: str = "") -> Chat:
+                cid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+                chat = Chat({"id": cid, "title": title or "New chat", "agent": agent, "status": "idle",
+                             "created_at": now(), "updated_at": now(),
+                             "usage": {"input_tokens": 0, "output_tokens": 0}}, [], [])
+                chat.save()
+                self.chats[cid] = chat
+                return chat
+
+            def get(self, cid: str) -> Chat | None:
+                return self.chats.get(cid)
+
+            def list(self) -> list[dict]:
+                return sorted((c.meta for c in self.chats.values()), key=lambda m: m["updated_at"], reverse=True)
+
+            def delete(self, cid: str) -> bool:
+                chat = self.chats.pop(cid, None)
+                if not chat:
+                    return False
+                if chat.busy:
+                    chat.task.cancel()
+                for f in chat.dir.glob("*"):
+                    f.unlink()
+                chat.dir.rmdir()
+                return True
+        __STORE_PY__
+
+        COPY <<'__INDEX_HTML__' /app/static/index.html
+        <!doctype html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Agent Portal</title>
+        <link rel="stylesheet" href="/static/app.css">
+        </head>
+        <body>
+        <div class="app">
+          <aside class="side" id="side">
+            <div class="brand"><span class="logo">◆</span> Agent Portal</div>
+            <button class="btn primary block" id="newChatBtn">＋ New chat</button>
+            <div class="side-label">Chats</div>
+            <div class="chat-list" id="chatList"></div>
+            <nav class="side-nav">
+              <a href="#/agents" data-nav="agents">🤖 Agents</a>
+              <a href="#/models" data-nav="models">🧠 Models</a>
+              <a href="#/files" data-nav="files">📁 Files</a>
+            </nav>
+          </aside>
+
+          <main class="main">
+            <!-- ============ CHAT ============ -->
+            <section class="view" id="view-chat">
+              <header class="chat-head">
+                <button class="icon-btn only-mobile" id="menuBtn" aria-label="Menu">☰</button>
+                <input class="chat-title" id="chatTitle" aria-label="Chat title" spellcheck="false">
+                <div class="agent-pick">
+                  <span class="muted">Agent</span>
+                  <select id="chatAgent" aria-label="Agent for this chat"></select>
+                </div>
+                <span class="status-pill" id="chatStatus"></span>
+              </header>
+              <div class="thread" id="thread"></div>
+              <div class="composer-wrap">
+                <div class="attach-row" id="attachRow"></div>
+                <div class="composer">
+                  <label class="icon-btn" title="Attach files (saved to workspace/inputs)">📎<input type="file" id="attachInput" multiple hidden></label>
+                  <textarea id="input" rows="1" placeholder="Message the agent…  (Enter to send, Shift+Enter for a new line)"></textarea>
+                  <button class="btn primary" id="sendBtn">Send</button>
+                  <button class="btn danger" id="stopBtn" hidden>■ Stop</button>
+                </div>
+                <div class="composer-hint" id="composerHint"></div>
+              </div>
+            </section>
+
+            <!-- ============ AGENTS ============ -->
+            <section class="view page" id="view-agents">
+              <div class="page-head"><h1>Agents</h1><button class="btn" id="newAgentBtn">＋ New agent</button></div>
+              <p class="muted">Each agent has its own model, instructions and tools. An agent can hand work to the agents you tick under “Can delegate to”, so a lead on one model can coordinate workers on others.</p>
+              <div class="two-col">
+                <div class="card list-card" id="agentList"></div>
+                <form class="card" id="agentForm" autocomplete="off"></form>
+              </div>
+            </section>
+
+            <!-- ============ MODELS ============ -->
+            <section class="view page" id="view-models">
+              <div class="page-head"><h1>Models</h1><button class="btn" id="addConnBtn">＋ Add connection</button></div>
+              <p class="muted">A connection is a place models come from: the built-in Ollama, Hugging Face, or any endpoint you enter (vLLM, llama.cpp, LM Studio, OpenAI-compatible APIs, Anthropic, another Ollama server).</p>
+              <form class="card" id="connForm" hidden></form>
+              <div id="connList"></div>
+            </section>
+
+            <!-- ============ FILES ============ -->
+            <section class="view page" id="view-files">
+              <div class="page-head"><h1>Files</h1>
+                <label class="btn">⬆ Upload<input type="file" id="uploadInput" multiple hidden></label>
+              </div>
+              <p class="muted">The shared <code>workspace</code> folder. It's the same folder you see in File Explorer.</p>
+              <div class="card">
+                <div class="crumbs" id="crumbs"></div>
+                <table class="files"><thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead><tbody id="fileRows"></tbody></table>
+              </div>
+            </section>
+          </main>
+        </div>
+        <script src="/static/app.js"></script>
+        </body>
+        </html>
+        __INDEX_HTML__
+
+        COPY <<'__APP_CSS__' /app/static/app.css
+        :root {
+          --bg: #f7f7f8; --panel: #ffffff; --side: #f0f1f3; --text: #1f2328; --muted: #6b7280; --border: #e3e5e8;
+          --accent: #4263eb; --accent-text: #fff; --soft: #eef1fb; --code: #f3f4f6;
+          --term-bg: #0f1419; --term-text: #d6dde6;
+          --ok: #2f9e44; --bad: #d63939; --warn: #c27c0e; --run: #1c7ed6;
+          --user: #4263eb; --user-text: #fff;
+        }
+        @media (prefers-color-scheme: dark) {
+          :root { --bg: #15171b; --panel: #1d2026; --side: #111316; --text: #e6e8eb; --muted: #959ca8; --border: #2d3139;
+                  --accent: #748ffc; --accent-text: #0d0f14; --soft: #232838; --code: #262a31;
+                  --term-bg: #0b0d10; --term-text: #d6dde6;
+                  --ok: #69db7c; --bad: #ff8787; --warn: #ffc94d; --run: #74c0fc; --user: #3b5bdb; --user-text: #fff; }
+        }
+        * { box-sizing: border-box; }
+        html, body { height: 100%; }
+        body { margin: 0; font: 14.5px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+        code, pre, .mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 12.8px; }
+        a { color: var(--accent); }
+        .muted { color: var(--muted); }
+        [hidden] { display: none !important; }
+
+        /* ---------- layout ---------- */
+        .app { display: grid; grid-template-columns: 270px 1fr; height: 100vh; }
+        .side { background: var(--side); border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 14px 10px; gap: 8px; min-height: 0; }
+        .brand { font-weight: 700; font-size: 16px; padding: 4px 8px 8px; }
+        .logo { color: var(--accent); }
+        .side-label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); padding: 8px 8px 2px; }
+        .chat-list { flex: 1; overflow-y: auto; min-height: 0; }
+        .chat-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; cursor: pointer; color: var(--text); text-decoration: none; }
+        .chat-item:hover { background: var(--panel); }
+        .chat-item.on { background: var(--panel); box-shadow: 0 0 0 1px var(--border); }
+        .chat-item .t { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .chat-item .del { visibility: hidden; border: 0; background: none; color: var(--muted); cursor: pointer; font-size: 15px; padding: 0 2px; }
+        .chat-item:hover .del { visibility: visible; }
+        .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--border); }
+        .dot.running { background: var(--run); animation: pulse 1.2s infinite; }
+        .dot.error { background: var(--bad); } .dot.stopped, .dot.interrupted { background: var(--warn); }
+        .side-nav { border-top: 1px solid var(--border); padding-top: 8px; display: grid; gap: 2px; }
+        .side-nav a { padding: 8px 10px; border-radius: 8px; color: var(--text); text-decoration: none; }
+        .side-nav a:hover, .side-nav a.on { background: var(--panel); }
+        .main { min-width: 0; min-height: 0; display: flex; }
+        .view { display: none; flex: 1; min-width: 0; min-height: 0; }
+        .view.on { display: flex; flex-direction: column; }
+        .page { overflow-y: auto; padding: 24px 32px 60px; }
+        .page-head { display: flex; align-items: center; gap: 12px; }
+        .page-head h1 { margin: 0; font-size: 22px; flex: 1; }
+        .only-mobile { display: none; }
+        @media (max-width: 820px) {
+          .app { grid-template-columns: 1fr; }
+          .side { position: fixed; inset: 0 30% 0 0; z-index: 30; transform: translateX(-105%); transition: transform .2s; }
+          .side.open { transform: none; box-shadow: 0 0 40px rgba(0,0,0,.3); }
+          .only-mobile { display: inline-flex; }
+          .page { padding: 16px; }
+        }
+
+        /* ---------- controls ---------- */
+        .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; font: inherit; font-weight: 550; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel); color: var(--text); cursor: pointer; white-space: nowrap; }
+        .btn:hover { border-color: var(--muted); }
+        .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+        .btn.danger { color: var(--bad); border-color: var(--bad); background: none; }
+        .btn.small { padding: 3px 10px; font-size: 13px; }
+        .btn.block { width: 100%; }
+        .btn:disabled { opacity: .5; cursor: default; }
+        .icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; border-radius: 8px; border: 0; background: none; cursor: pointer; font-size: 17px; color: var(--muted); flex: none; }
+        .icon-btn:hover { background: var(--code); }
+        input, select, textarea { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; width: 100%; }
+        input:focus, select:focus, textarea:focus { outline: 2px solid color-mix(in srgb, var(--accent) 40%, transparent); border-color: var(--accent); }
+        label.f { display: block; font-size: 12.5px; color: var(--muted); margin: 12px 0 4px; font-weight: 550; }
+        .hint { font-size: 12px; color: var(--muted); margin-top: 3px; }
+        .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+        .row > .grow { flex: 1; min-width: 140px; }
+        .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 12px; }
+        @media (max-width: 700px) { .grid3 { grid-template-columns: 1fr; } }
+        .checks { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+        .checks label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+        .checks input { width: auto; }
+        .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; margin-top: 16px; }
+        .two-col { display: grid; grid-template-columns: 300px 1fr; gap: 16px; align-items: start; }
+        @media (max-width: 1000px) { .two-col { grid-template-columns: 1fr; } }
+        .list-card { padding: 6px; }
+        .list-item { display: flex; gap: 10px; padding: 10px; border-radius: 8px; cursor: pointer; align-items: flex-start; }
+        .list-item:hover { background: var(--code); }
+        .list-item.on { background: var(--soft); }
+        .avatar { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; color: #fff; font-weight: 700; font-size: 13px; flex: none; text-transform: uppercase; }
+        .badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px; background: var(--code); color: var(--muted); margin-right: 4px; }
+        .badge.cap-tools { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+        .badge.cap-vision { background: color-mix(in srgb, var(--run) 15%, transparent); color: var(--run); }
+        .badge.cap-thinking { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+        .err { color: var(--bad); }
+        .ok { color: var(--ok); }
+        .progress { height: 6px; background: var(--code); border-radius: 3px; overflow: hidden; margin-top: 8px; }
+        .progress > div { height: 100%; background: var(--accent); width: 0; transition: width .3s; }
+        table { width: 100%; border-collapse: collapse; }
+        td, th { text-align: left; padding: 8px 6px; border-top: 1px solid var(--border); vertical-align: top; }
+        th { font-size: 12px; color: var(--muted); font-weight: 550; border-top: 0; }
+        .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+        .chip { border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px; font-size: 12.5px; cursor: pointer; background: var(--panel); color: var(--text); }
+        .chip:hover { border-color: var(--accent); }
+        .crumbs { margin-bottom: 8px; }
+
+        /* ---------- chat ---------- */
+        .chat-head { display: flex; align-items: center; gap: 12px; padding: 10px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
+        .chat-title { border: 0; background: none; font-weight: 650; font-size: 15px; padding: 6px 8px; flex: 1; min-width: 0; }
+        .chat-title:hover { background: var(--code); }
+        .agent-pick { display: flex; align-items: center; gap: 8px; }
+        .agent-pick select { width: auto; max-width: 280px; }
+        .status-pill { font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 999px; }
+        .status-pill.running { color: var(--run); background: color-mix(in srgb, var(--run) 14%, transparent); }
+        .status-pill.error { color: var(--bad); background: color-mix(in srgb, var(--bad) 14%, transparent); }
+        .status-pill.stopped, .status-pill.interrupted { color: var(--warn); background: color-mix(in srgb, var(--warn) 16%, transparent); }
+        .thread { flex: 1; overflow-y: auto; padding: 24px max(20px, calc((100% - 860px) / 2)) 40px; }
+        .welcome { text-align: center; margin-top: 10vh; }
+        .welcome h2 { font-size: 24px; margin: 0 0 6px; }
+        .welcome .chips { justify-content: center; margin-top: 18px; }
+        .msg-user { display: flex; justify-content: flex-end; margin: 18px 0; }
+        .msg-user .bubble { background: var(--user); color: var(--user-text); padding: 10px 14px; border-radius: 16px 16px 4px 16px; max-width: 80%; white-space: pre-wrap; word-break: break-word; }
+        .msg-user .att { font-size: 12px; opacity: .85; margin-top: 4px; }
+        .run { display: grid; grid-template-columns: 32px 1fr; gap: 10px; margin: 18px 0; }
+        .run-head { display: flex; align-items: baseline; gap: 8px; margin: 4px 0 6px; flex-wrap: wrap; }
+        .run-head b { font-size: 14px; }
+        .run-head .model { font-size: 12px; color: var(--muted); }
+        .run-body > * { margin-bottom: 8px; }
+        .run-body > *:last-child { margin-bottom: 0; }
+        .md { word-break: break-word; }
+        .md p { margin: 0 0 8px; } .md p:last-child { margin-bottom: 0; }
+        .md ul, .md ol { margin: 4px 0 8px; padding-left: 22px; }
+        .md h1, .md h2, .md h3, .md h4 { margin: 12px 0 6px; font-size: 15px; }
+        .md code { background: var(--code); padding: 1px 5px; border-radius: 4px; }
+        .md pre { background: var(--code); padding: 10px 12px; border-radius: 8px; overflow-x: auto; margin: 6px 0; }
+        .md pre code { background: none; padding: 0; }
+        .streaming { white-space: pre-wrap; }
+        .typing { display: inline-flex; gap: 4px; align-items: center; color: var(--muted); font-size: 13px; }
+        .typing i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: bounce 1.2s infinite; }
+        .typing i:nth-child(2) { animation-delay: .15s; } .typing i:nth-child(3) { animation-delay: .3s; }
+        @keyframes bounce { 0%, 60%, 100% { transform: translateY(0); opacity: .5; } 30% { transform: translateY(-4px); opacity: 1; } }
+        @keyframes pulse { 50% { opacity: .35; } }
+        details.think { border-left: 3px solid var(--border); padding: 2px 0 2px 12px; }
+        details.think summary { cursor: pointer; color: var(--muted); font-size: 13px; list-style: none; user-select: none; }
+        details.think summary::before { content: "▸ "; } details.think[open] summary::before { content: "▾ "; }
+        details.think .tx { white-space: pre-wrap; color: var(--muted); font-size: 13px; max-height: 260px; overflow-y: auto; margin-top: 4px; }
+        .tool { border: 1px solid var(--border); border-radius: 10px; background: var(--panel); overflow: hidden; }
+        .tool.failed { border-color: color-mix(in srgb, var(--bad) 60%, var(--border)); }
+        .tool-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; cursor: pointer; user-select: none; }
+        .tool-head .ic { width: 18px; text-align: center; }
+        .tool-head .lbl { font-weight: 600; font-size: 13px; white-space: nowrap; }
+        .tool-head .sum { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+        .tool-head .st { font-size: 12px; font-weight: 600; white-space: nowrap; }
+        .tool-body { border-top: 1px solid var(--border); padding: 10px 12px; }
+        .tool.collapsed .tool-body { display: none; }
+        .spinner { width: 13px; height: 13px; border: 2px solid color-mix(in srgb, var(--run) 30%, transparent); border-top-color: var(--run); border-radius: 50%; animation: spin .8s linear infinite; display: inline-block; vertical-align: -2px; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        .term { background: var(--term-bg); color: var(--term-text); border-radius: 8px; padding: 10px 12px; margin: 0; white-space: pre-wrap; word-break: break-word; max-height: 360px; overflow-y: auto; }
+        .term .cmd { color: #8ce99a; }
+        .term-out { margin-top: 6px; }
+        .codeview { background: var(--code); border-radius: 8px; padding: 10px 12px; margin: 6px 0 0; white-space: pre-wrap; word-break: break-word; max-height: 360px; overflow-y: auto; }
+        .tool-body img { max-width: 100%; max-height: 360px; border-radius: 8px; display: block; }
+        .child { border-left: 3px solid var(--border); padding-left: 12px; margin-top: 10px; }
+        .child .run { margin: 8px 0; }
+        .notice { font-size: 13px; padding: 6px 10px; border-radius: 8px; }
+        .notice.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); }
+        .notice.error { color: var(--bad); background: color-mix(in srgb, var(--bad) 10%, transparent); }
+        .usage { font-size: 11.5px; color: var(--muted); }
+        .composer-wrap { padding: 10px max(20px, calc((100% - 860px) / 2)) 16px; }
+        .composer { display: flex; align-items: flex-end; gap: 8px; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 8px; box-shadow: 0 2px 10px rgba(0,0,0,.04); }
+        .composer textarea { border: 0; resize: none; max-height: 220px; padding: 7px 4px; background: none; }
+        .composer textarea:focus { outline: none; }
+        .composer-hint { font-size: 12px; color: var(--muted); text-align: center; margin-top: 6px; min-height: 16px; }
+        .attach-row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+        .attach-row .chip { cursor: default; }
+        .attach-row .chip button { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 0 0 0 4px; }
+
+        /* ---------- modal ---------- */
+        .modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: grid; place-items: center; z-index: 50; }
+        .modal .card { width: min(420px, calc(100vw - 32px)); margin: 0; }
+        __APP_CSS__
+
+        COPY <<'__APP_JS__' /app/static/app.js
+        "use strict";
+        // ============================================================ basics
+        const $$ = (s, el = document) => el.querySelector(s);
+        const $$$$ = (s, el = document) => [...el.querySelectorAll(s)];
+        const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+        const h = (html) => { const t = document.createElement("template"); t.innerHTML = html.trim(); return t.content.firstElementChild; };
+        const fmtSize = (n) => !n ? "" : n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(1) + " KB" : n < 1073741824 ? (n / 1048576).toFixed(1) + " MB" : (n / 1073741824).toFixed(2) + " GB";
+        const fmtSecs = (s) => s < 60 ? `$${s.toFixed(s < 10 ? 1 : 0)}s` : `$${Math.floor(s / 60)}m $${Math.round(s % 60)}s`;
+        let KEY = ""; try { KEY = localStorage.getItem("portalKey") || ""; } catch { /* storage unavailable */ }
+        const withKey = (u) => KEY ? u + (u.includes("?") ? "&" : "?") + "key=" + encodeURIComponent(KEY) : u;
+
+        async function api(path, opts = {}) {
+          const headers = { ...(opts.headers || {}) };
+          if (KEY) headers.Authorization = "Bearer " + KEY;
+          if (opts.json !== undefined) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(opts.json); }
+          const r = await fetch(path, { ...opts, headers });
+          if (r.status === 401) { showKeyBox(); throw new Error("Sign-in required"); }
+          const body = (r.headers.get("content-type") || "").includes("json") ? await r.json() : await r.text();
+          if (!r.ok) throw new Error(typeof body?.detail === "string" ? body.detail : body?.detail ? JSON.stringify(body.detail) : (typeof body === "string" && body) || r.statusText);
+          return body;
+        }
+
+        async function streamLines(path, json, onLine) {
+          const headers = { "Content-Type": "application/json" };
+          if (KEY) headers.Authorization = "Bearer " + KEY;
+          const r = await fetch(path, { method: "POST", headers, body: JSON.stringify(json) });
+          if (!r.ok) throw new Error((await r.text()) || r.statusText);
+          const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            let i;
+            while ((i = buf.indexOf("\n")) >= 0) { const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (line) onLine(JSON.parse(line)); }
+          }
+        }
+
+        function showKeyBox() {
+          if ($$("#keyBox")) return;
+          document.body.append(h(`<div class="modal" id="keyBox"><form class="card">
+            <h3 style="margin:0 0 6px">Sign in</h3>
+            <label class="f" for="keyInput">Portal key (PORTAL_API_KEY in the .env file)</label>
+            <input id="keyInput" type="password" autocomplete="off" required>
+            <div class="row" style="margin-top:12px;justify-content:flex-end"><button class="btn primary">Continue</button></div></form></div>`));
+          $$("#keyInput").focus();
+          $$("#keyBox form").onsubmit = (e) => { e.preventDefault(); KEY = $$("#keyInput").value.trim(); try { localStorage.setItem("portalKey", KEY); } catch { /* ignore */ } location.reload(); };
+        }
+
+        // Small, safe markdown: code blocks, inline code, bold/italic, headings, lists, links.
+        function md(src) {
+          const parts = String(src).split("```");
+          return parts.map((p, i) => {
+            if (i % 2) { const nl = p.indexOf("\n"); const code = nl >= 0 ? p.slice(nl + 1) : p; return `<pre><code>$${esc(code.replace(/\n$$/, ""))}</code></pre>`; }
+            return mdBlocks(p);
+          }).join("");
+        }
+        function mdInline(s) {
+          return esc(s)
+            .replace(/`([^`]+)`/g, "<code>$$1</code>")
+            .replace(/\*\*([^*]+)\*\*/g, "<b>$$1</b>")
+            .replace(/(^|[^*])\*([^*\n]+)\*/g, "$$1<i>$$2</i>")
+            .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$$2" target="_blank" rel="noopener">$$1</a>');
+        }
+        function mdBlocks(text) {
+          const out = []; let list = null, para = [];
+          const flushPara = () => { if (para.length) { out.push(`<p>$${para.map(mdInline).join("<br>")}</p>`); para = []; } };
+          const flushList = () => { if (list) { out.push(`<$${list.t}>$${list.items.map((x) => `<li>$${mdInline(x)}</li>`).join("")}</$${list.t}>`); list = null; } };
+          for (const line of text.split("\n")) {
+            let m;
+            if (!line.trim()) { flushPara(); flushList(); continue; }
+            if ((m = line.match(/^(#{1,4})\s+(.*)/))) { flushPara(); flushList(); out.push(`<h$${m[1].length + 1}>$${mdInline(m[2])}</h$${m[1].length + 1}>`); continue; }
+            if ((m = line.match(/^\s*([-*]|\d+[.)])\s+(.*)/))) {
+              flushPara(); const t = /\d/.test(m[1]) ? "ol" : "ul";
+              if (!list || list.t !== t) { flushList(); list = { t, items: [] }; }
+              list.items.push(m[2]); continue;
+            }
+            flushList(); para.push(line);
+          }
+          flushPara(); flushList();
+          return out.join("");
+        }
+
+        // ============================================================ state & routing
+        const S = { agents: [], conns: [], chats: [], chatId: null, es: null, attachments: [], agentSel: null };
+
+        function route() {
+          const [, view = "chat", id] = (location.hash || "#/").split("/");
+          $$$$(".view").forEach((v) => v.classList.toggle("on", v.id === "view-" + (view || "chat")));
+          $$$$(".side-nav a").forEach((a) => a.classList.toggle("on", a.dataset.nav === view));
+          $$("#side").classList.remove("open");
+          if (view === "agents") renderAgentsPage();
+          else if (view === "models") renderModelsPage();
+          else if (view === "files") loadFiles();
+          else openChat(view === "chat" ? id || null : null);
+        }
+        window.addEventListener("hashchange", route);
+        $$("#menuBtn").onclick = () => $$("#side").classList.toggle("open");
+
+        async function loadAgents() {
+          S.agents = (await api("/api/agents")).agents;
+          const sel = $$("#chatAgent"); const prev = sel.value;
+          sel.innerHTML = S.agents.map((a) => `<option value="$${esc(a.name)}">$${esc(a.name)} · $${esc(a.model)}</option>`).join("");
+          if (prev && S.agents.some((a) => a.name === prev)) sel.value = prev;
+          else if (S.agents.some((a) => a.name === "lead")) sel.value = "lead";
+        }
+
+        // ============================================================ sidebar
+        async function loadChats() {
+          S.chats = (await api("/api/chats")).chats;
+          $$("#chatList").innerHTML = S.chats.map((c) => `
+            <a class="chat-item $${c.id === S.chatId ? "on" : ""}" href="#/chat/$${c.id}">
+              <span class="dot $${c.status}"></span><span class="t">$${esc(c.title)}</span>
+              <button class="del" data-del="$${c.id}" title="Delete chat">🗑</button></a>`).join("") || `<div class="muted" style="padding:8px 10px">No chats yet.</div>`;
+          $$$$("#chatList [data-del]").forEach((b) => b.onclick = async (e) => {
+            e.preventDefault(); e.stopPropagation();
+            if (!confirm("Delete this chat? Files the agents made stay in the workspace.")) return;
+            await api("/api/chats/" + b.dataset.del, { method: "DELETE" });
+            if (S.chatId === b.dataset.del) location.hash = "#/";
+            loadChats();
+          });
+        }
+        $$("#newChatBtn").onclick = () => { location.hash = "#/"; setTimeout(() => $$("#input").focus(), 50); };
+
+        // ============================================================ chat view
+        let R; // render state for the open chat
+        const thread = $$("#thread");
+
+        function openChat(id) {
+          if (S.es) { S.es.close(); S.es = null; }
+          S.chatId = id;
+          $$$$("#chatList .chat-item").forEach((a) => a.classList.toggle("on", a.getAttribute("href") === "#/chat/" + id));
+          R = { runs: {}, calls: {}, keys: {}, synced: false };
+          thread.innerHTML = "";
+          if (!id) {
+            $$("#chatTitle").value = "New chat"; $$("#chatTitle").disabled = true;
+            setStatus("idle");
+            renderWelcome();
+            return;
+          }
+          $$("#chatTitle").disabled = false;
+          const es = new EventSource(withKey(`/api/chats/$${id}/events`));
+          S.es = es;
+          es.onmessage = (m) => {
+            const ev = JSON.parse(m.data);
+            const stick = !R.synced || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 120;
+            handle(ev);
+            if (stick) thread.scrollTop = thread.scrollHeight;
+          };
+          es.onerror = () => { if (es.readyState === EventSource.CLOSED) setTimeout(() => S.chatId === id && openChat(id), 2000); };
+        }
+
+        function renderWelcome() {
+          const a = S.agents.find((x) => x.name === $$("#chatAgent").value);
+          thread.append(h(`<div class="welcome">
+            <h2>What should the agents do?</h2>
+            <div class="muted">$${a ? `Talking to <b>$${esc(a.name)}</b> on <span class="mono">$${esc(a.model)}</span>. Change the agent at the top right.` : "Create an agent first on the Agents page."}</div>
+            <div class="chips">
+              <button class="chip">Make 512px thumbnails of every image in inputs/ and list their sizes</button>
+              <button class="chip">Write and run a Python script that plots y = sin(x) and saves it to outputs/</button>
+              <button class="chip">What tools and Python packages do you have available?</button>
+            </div></div>`));
+          $$$$(".welcome .chip").forEach((c) => c.onclick = () => { $$("#input").value = c.textContent; autosize(); $$("#input").focus(); });
+        }
+
+        function setStatus(status, meta) {
+          const pill = $$("#chatStatus");
+          const label = { running: "working…", error: "error", stopped: "stopped", interrupted: "interrupted" }[status] || "";
+          pill.className = "status-pill " + status; pill.textContent = label;
+          const busy = status === "running";
+          $$("#sendBtn").hidden = busy; $$("#stopBtn").hidden = !busy;
+          $$("#chatAgent").disabled = busy;
+          $$("#composerHint").textContent = busy ? "The agent is working. You can watch it here, or press Stop." : "";
+          if (meta) {
+            if (document.activeElement !== $$("#chatTitle")) $$("#chatTitle").value = meta.title;
+            if ($$("#chatAgent").value !== meta.agent) $$("#chatAgent").value = meta.agent;
+            const it = $$(`#chatList a[href="#/chat/$${meta.id}"] .dot`);
+            if (it) it.className = "dot " + status; else loadChats();
+          }
+        }
+
+        const TOOL_UI = {
+          run_command: { ic: "⌨", running: "Running", done: "Ran", sum: (i) => (i.command || "").split("\n")[0] },
+          write_file: { ic: "✎", running: "Writing", done: "Wrote", sum: (i) => i.path },
+          read_file: { ic: "📄", running: "Reading", done: "Read", sum: (i) => i.path },
+          list_files: { ic: "📁", running: "Listing", done: "Listed", sum: (i) => i.path || "." },
+          view_image: { ic: "🖼", running: "Looking at", done: "Looked at", sum: (i) => i.path },
+          delegate: { ic: "↳", running: "Delegating to", done: "Delegated to", sum: (i) => i.agent },
+        };
+
+        function runBody(run) { return R.runs[run]?.body; }
+        function addToRun(run, el) {
+          const r = R.runs[run]; if (!r) { thread.append(el); return el; }
+          if (r.wait && r.wait.isConnected) r.body.insertBefore(el, r.wait); else r.body.append(el);
+          return el;
+        }
+        function setWaiting(run, on, label = "Waiting for the model…") {
+          const r = R.runs[run]; if (!r) return;
+          if (on) { if (!r.wait) r.wait = h(`<div class="typing"><i></i><i></i><i></i>&nbsp;<span></span></div>`); $$("span", r.wait).textContent = label; r.body.append(r.wait); }
+          else if (r.wait) r.wait.remove();
+        }
+        function block(ev, key, make) {
+          if (!R.keys[key]) R.keys[key] = make();
+          if (!R.keys[key].el.isConnected) addToRun(ev.run, R.keys[key].el);
+          return R.keys[key];
+        }
+        const thinkBlock = (open) => { const el = h(`<details class="think" $${open ? "open" : ""}><summary>Thinking…</summary><div class="tx"></div></details>`); return { el, tx: $$(".tx", el) }; };
+        const textBlock = () => ({ el: h(`<div class="md streaming"></div>`), raw: "" });
+
+        function handle(ev) {
+          switch (ev.type) {
+            case "status": setStatus(ev.status, ev.meta); break;
+            case "synced": R.synced = true; thread.scrollTop = thread.scrollHeight; break;
+            case "user": {
+              const att = ev.attachments?.length ? `<div class="att">📎 $${ev.attachments.map(esc).join(", ")}</div>` : "";
+              thread.append(h(`<div class="msg-user"><div class="bubble">$${esc(ev.text)}$${att}</div></div>`)); break;
+            }
+            case "agent_start": {
+              const el = h(`<div class="run">
+                <div class="avatar" style="background:$${esc(ev.color)}">$${esc(ev.agent[0])}</div>
+                <div><div class="run-head"><b>$${esc(ev.agent)}</b><span class="model">$${esc(ev.model)} · $${esc(ev.connection)}</span><span class="usage"></span></div>
+                <div class="run-body"></div></div></div>`);
+              const parent = ev.parent_call && R.calls[ev.parent_call] ? R.calls[ev.parent_call].child : thread;
+              parent.append(el);
+              R.runs[ev.run] = { body: $$(".run-body", el), usage: $$(".usage", el) };
+              break;
+            }
+            case "step": setWaiting(ev.run, true, ev.step > 1 ? "Working…" : "Waiting for the model…"); break;
+            case "thinking_delta": {
+              const b = block(ev, ev.key, () => thinkBlock(true));
+              b.tx.textContent += ev.text; b.tx.scrollTop = b.tx.scrollHeight;
+              setWaiting(ev.run, false); break;
+            }
+            case "thinking": {
+              const b = block(ev, `$${ev.run}:$${ev.step}:think`, () => thinkBlock(false));
+              b.tx.textContent = ev.text; b.el.open = false;
+              $$("summary", b.el).textContent = `Thought process ($${ev.text.split(/\s+/).length.toLocaleString()} words)`; break;
+            }
+            case "text_delta": {
+              const b = block(ev, ev.key, textBlock);
+              b.raw += ev.text; b.el.textContent = b.raw; setWaiting(ev.run, false); break;
+            }
+            case "text": {
+              const b = block(ev, `$${ev.run}:$${ev.step}:text`, textBlock);
+              b.el.classList.remove("streaming"); b.el.innerHTML = md(ev.text); break;
+            }
+            case "tool_start": setWaiting(ev.run, false); addToRun(ev.run, toolCard(ev)); break;
+            case "tool_output": {
+              const c = R.calls[ev.call]; if (!c || !c.out) break;
+              c.out.textContent += ev.text; c.term.scrollTop = c.term.scrollHeight; break;
+            }
+            case "tool_end": finishTool(ev); break;
+            case "notice": {
+              const el = h(`<div class="notice $${esc(ev.level)}">$${ev.level === "error" ? "✕" : "⚠"} $${esc(ev.message)}</div>`);
+              if (ev.run && R.runs[ev.run]) addToRun(ev.run, el); else thread.append(el);
+              break;
+            }
+            case "agent_end": {
+              setWaiting(ev.run, false);
+              const r = R.runs[ev.run];
+              if (r && ev.usage && (ev.usage.input_tokens || ev.usage.output_tokens))
+                r.usage.textContent = `· $${ev.usage.input_tokens.toLocaleString()} in / $${ev.usage.output_tokens.toLocaleString()} out tokens`;
+              if (ev.status === "error" && ev.error && r) addToRun(ev.run, h(`<div class="notice error">✕ $${esc(ev.error)}</div>`));
+              break;
+            }
+            case "turn_end": loadChats().catch(() => {}); break;
+          }
+        }
+
+        function toolCard(ev) {
+          const ui = TOOL_UI[ev.name] || { ic: "🔧", running: "Using", done: "Used", sum: () => ev.name };
+          const i = ev.input || {};
+          const el = h(`<div class="tool">
+            <div class="tool-head"><span class="ic">$${ui.ic}</span><span class="lbl">$${esc(ui.running)}</span>
+              <span class="sum mono">$${esc(ui.sum(i) || "")}</span><span class="st"><span class="spinner"></span> <span class="tm"></span></span></div>
+            <div class="tool-body"></div></div>`);
+          const body = $$(".tool-body", el);
+          const c = { el, ev, ui, start: Date.now(), body };
+          if (ev.name === "run_command") {
+            c.term = h(`<pre class="term"><span class="cmd"></span><div class="term-out"></div></pre>`);
+            $$(".cmd", c.term).textContent = "$$ " + (i.command || "");
+            c.out = $$(".term-out", c.term); body.append(c.term);
+          } else if (ev.name === "write_file") {
+            body.append(h(`<pre class="codeview"></pre>`)); $$(".codeview", body).textContent = i.content || "";
+            el.classList.add("collapsed");
+          } else if (ev.name === "delegate") {
+            body.append(h(`<div class="muted" style="white-space:pre-wrap"></div>`)); body.lastChild.textContent = i.task || "";
+            c.child = h(`<div class="child"></div>`); body.append(c.child);
+          } else {
+            el.classList.add("collapsed");
+          }
+          $$(".tool-head", el).onclick = () => el.classList.toggle("collapsed");
+          c.timer = setInterval(() => { $$(".tm", el).textContent = fmtSecs((Date.now() - c.start) / 1000); }, 500);
+          R.calls[ev.call] = c;
+          return el;
+        }
+
+        function finishTool(ev) {
+          const c = R.calls[ev.call]; if (!c) return;
+          clearInterval(c.timer);
+          const { el, ui, body } = c;
+          $$(".lbl", el).textContent = ui.done;
+          const code = ev.exit_code != null ? ` · exit $${ev.exit_code}` : "";
+          $$(".st", el).innerHTML = ev.ok ? `<span class="ok">✓ $${fmtSecs(ev.duration)}</span>` : `<span class="err">✕ failed$${esc(code)} · $${fmtSecs(ev.duration)}</span>`;
+          el.classList.toggle("failed", !ev.ok);
+          if (c.ev.name === "run_command") {
+            if (!c.out.textContent && ev.output) c.out.textContent = ev.output.replace(/^exit code \d+.*\n?/, "");
+            if (!c.out.textContent) c.out.textContent = ev.ok ? "(no output)" : ev.output;
+          } else if (c.ev.name === "view_image" && ev.ok) {
+            (ev.images || []).forEach((p) => body.append(h(`<img alt="" src="$${esc(withKey("/api/files/raw?path=" + encodeURIComponent(p)))}">`)));
+          } else if (c.ev.name === "delegate") {
+            if (!ev.ok) body.append(h(`<div class="notice error">$${esc(ev.output)}</div>`));
+          } else if (c.ev.name !== "write_file" || !ev.ok) {
+            const pre = h(`<pre class="codeview"></pre>`); pre.textContent = ev.output; body.append(pre);
+          }
+          if (!ev.ok) el.classList.remove("collapsed");
+          else if (c.ev.name !== "delegate" && R.synced) el.classList.add("collapsed");
+          else if (c.ev.name !== "delegate") el.classList.add("collapsed");
+        }
+
+        // ---------- composer
+        const input = $$("#input");
+        function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 220) + "px"; }
+        input.addEventListener("input", autosize);
+        input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
+        $$("#sendBtn").onclick = send;
+        $$("#stopBtn").onclick = () => S.chatId && api(`/api/chats/$${S.chatId}/stop`, { method: "POST" });
+
+        async function send() {
+          const text = input.value.trim();
+          if (!text || !$$("#stopBtn").hidden) return;
+          $$("#sendBtn").disabled = true;
+          try {
+            let id = S.chatId;
+            if (!id) {
+              const chat = await api("/api/chats", { method: "POST", json: { agent: $$("#chatAgent").value } });
+              id = chat.id;
+            }
+            await api(`/api/chats/$${id}/messages`, { method: "POST", json: { text, attachments: S.attachments.map((a) => a.path) } });
+            input.value = ""; autosize(); S.attachments = []; renderAttachments();
+            if (id !== S.chatId) { location.hash = "#/chat/" + id; }
+            loadChats();
+          } catch (e) { alert(e.message); } finally { $$("#sendBtn").disabled = false; }
+        }
+
+        $$("#attachInput").onchange = async (e) => {
+          for (const f of e.target.files) {
+            const fd = new FormData(); fd.append("path", "inputs"); fd.append("file", f);
+            try { const r = await api("/api/files/upload", { method: "POST", body: fd }); S.attachments.push({ path: r.saved }); } catch (err) { alert(err.message); }
+          }
+          e.target.value = ""; renderAttachments();
+        };
+        function renderAttachments() {
+          $$("#attachRow").innerHTML = S.attachments.map((a, i) => `<span class="chip">📎 $${esc(a.path)}<button data-i="$${i}" title="Remove">✕</button></span>`).join("");
+          $$$$("#attachRow button").forEach((b) => b.onclick = () => { S.attachments.splice(+b.dataset.i, 1); renderAttachments(); });
+        }
+
+        $$("#chatAgent").onchange = async () => {
+          if (S.chatId) await api(`/api/chats/$${S.chatId}`, { method: "PATCH", json: { agent: $$("#chatAgent").value } });
+          else { thread.innerHTML = ""; renderWelcome(); }
+        };
+        $$("#chatTitle").onchange = async () => { if (S.chatId) { await api(`/api/chats/$${S.chatId}`, { method: "PATCH", json: { title: $$("#chatTitle").value } }); loadChats(); } };
+
+        // ============================================================ agents page
+        async function renderAgentsPage() {
+          await Promise.all([loadAgents(), loadConns()]);
+          if (!S.agentSel || !S.agents.some((a) => a.name === S.agentSel)) S.agentSel = S.agents[0]?.name || "";
+          $$("#agentList").innerHTML = S.agents.map((a) => `
+            <div class="list-item $${a.name === S.agentSel ? "on" : ""}" data-name="$${esc(a.name)}">
+              <div class="avatar" style="background:$${esc(a.color)}">$${esc(a.name[0])}</div>
+              <div style="min-width:0"><b>$${esc(a.name)}</b><div class="muted mono" style="font-size:12px">$${esc(a.model)}</div>
+              <div class="muted" style="font-size:12.5px">$${esc(a.description)}</div></div></div>`).join("");
+          $$$$("#agentList .list-item").forEach((el) => el.onclick = () => { S.agentSel = el.dataset.name; renderAgentsPage(); });
+          agentForm(S.agents.find((a) => a.name === S.agentSel));
+        }
+        $$("#newAgentBtn").onclick = () => { S.agentSel = ""; $$$$("#agentList .list-item").forEach((x) => x.classList.remove("on")); agentForm(null); };
+
+        async function agentForm(a) {
+          const isNew = !a;
+          const defaults = (await api("/api/info")).agent_defaults;
+          a = a || { ...defaults, name: "", color: "#" + Math.floor(Math.random() * 0xaaaaaa + 0x222222).toString(16) };
+          const f = $$("#agentForm");
+          const tool = (v, label) => `<label><input type="checkbox" name="tools" value="$${v}" $${a.tools.includes(v) ? "checked" : ""}> $${label}</label>`;
+          f.innerHTML = `
+            <div class="row"><h2 class="grow" style="margin:0;font-size:17px">$${isNew ? "New agent" : "Edit " + esc(a.name)}</h2>
+              $${isNew ? "" : `<button type="button" class="btn small" id="chatWithBtn">💬 Chat with $${esc(a.name)}</button>`}</div>
+            <div class="row">
+              <div class="grow"><label class="f" for="fName">Name</label><input id="fName" value="$${esc(a.name)}" $${isNew ? "" : "readonly"} required pattern="[a-z0-9][a-z0-9_\\-]{0,39}" placeholder="e.g. researcher"></div>
+              <div style="width:90px"><label class="f" for="fColor">Colour</label><input id="fColor" type="color" value="$${esc(a.color)}" style="padding:2px;height:36px"></div>
+            </div>
+            <label class="f" for="fDesc">Description</label>
+            <input id="fDesc" value="$${esc(a.description)}" placeholder="What it's good at. Other agents see this when choosing who to delegate to.">
+            <div class="row">
+              <div class="grow"><label class="f" for="fConn">Model source</label><select id="fConn">$${S.conns.map((c) => `<option value="$${esc(c.id)}" $${c.id === a.connection ? "selected" : ""}>$${esc(c.name)}</option>`).join("")}</select></div>
+              <div class="grow" style="flex:2"><label class="f" for="fModelSel">Model</label><select id="fModelSel"></select>
+                <input id="fModel" class="mono" style="margin-top:6px" placeholder="model name, e.g. gemma4 or Qwen/Qwen3-Coder-30B-A3B-Instruct" value="$${esc(a.model)}" hidden></div>
+            </div>
+            <div class="hint" id="fModelInfo"></div>
+            <label class="f" for="fPrompt">Instructions</label>
+            <textarea id="fPrompt" rows="6" placeholder="How this agent should behave, what it focuses on, any rules.">$${esc(a.system_prompt)}</textarea>
+            <div class="grid3">
+              <div data-for="ollama openai"><label class="f" for="fThink">Thinking</label><select id="fThink">
+                $${["auto", "on", "off"].map((v) => `<option value="$${v}" $${a.thinking === v ? "selected" : ""}>$${{ auto: "Model default", on: "On", off: "Off (faster)" }[v]}</option>`).join("")}</select></div>
+              <div data-for="anthropic"><label class="f" for="fEffort">Effort</label><select id="fEffort">
+                $${["low", "medium", "high", "xhigh", "max"].map((v) => `<option $${a.effort === v ? "selected" : ""}>$${v}</option>`).join("")}</select></div>
+              <div><label class="f" for="fTemp">Temperature</label><input id="fTemp" type="number" step="0.1" min="0" max="2" placeholder="model default" value="$${a.temperature ?? ""}"></div>
+              <div data-for="ollama"><label class="f" for="fCtx">Context length (tokens)</label><input id="fCtx" type="number" min="2048" step="1024" value="$${a.context_length}"></div>
+              <div><label class="f" for="fMaxTok">Max reply tokens</label><input id="fMaxTok" type="number" min="256" value="$${a.max_tokens}"></div>
+              <div><label class="f" for="fSteps">Max steps per message</label><input id="fSteps" type="number" min="1" max="500" value="$${a.max_steps}"></div>
+            </div>
+            <label class="f">Tools</label>
+            <div class="checks">$${tool("run_command", "Run commands")}$${tool("files", "Read &amp; write files")}$${tool("view_image", "View images")}$${tool("delegate", "Delegate to other agents")}</div>
+            <label class="f">Can delegate to</label>
+            <div class="checks" id="fDelegates">$${S.agents.filter((x) => x.name !== a.name).map((x) => `<label><input type="checkbox" value="$${esc(x.name)}" $${a.delegates.includes(x.name) ? "checked" : ""}> $${esc(x.name)}</label>`).join("") || '<span class="muted">No other agents yet.</span>'}</div>
+            <div class="row" style="margin-top:18px"><button class="btn primary">Save</button>
+              $${isNew ? "" : '<button type="button" class="btn danger" id="delAgentBtn">Delete</button>'}<span id="agentMsg" class="muted"></span></div>`;
+
+          const modelSel = $$("#fModelSel"), modelIn = $$("#fModel");
+          let models = [];
+          const showFor = () => {
+            const t = S.conns.find((c) => c.id === $$("#fConn").value)?.type;
+            $$$$("[data-for]", f).forEach((d) => d.hidden = !d.dataset.for.split(" ").includes(t));
+          };
+          const describe = () => {
+            const m = models.find((x) => x.id === (modelSel.value === "__custom" ? modelIn.value.trim() : modelSel.value));
+            const conn = S.conns.find((c) => c.id === $$("#fConn").value);
+            let txt = "";
+            if (m && m.capabilities?.length) txt = "Supports: " + m.capabilities.map((c) => `<span class="badge cap-$${esc(c)}">$${esc(c)}</span>`).join("");
+            if (m && conn?.type === "ollama" && m.capabilities?.length && !m.capabilities.includes("tools")) txt += ` <span class="err">This model can't use tools, so it can only chat.</span>`;
+            if (!m && conn?.type === "ollama" && modelIn.value.trim()) txt = `<span class="err">Not downloaded yet. Download it on the Models page first.</span>`;
+            $$("#fModelInfo").innerHTML = txt;
+          };
+          const loadModelList = async () => {
+            modelSel.innerHTML = "<option>Loading…</option>";
+            let r = { models: [] };
+            try { r = await api(`/api/connections/$${$$("#fConn").value}/models`); } catch (e) { r.error = e.message; }
+            models = r.models || [];
+            const cur = modelIn.value.trim();
+            modelSel.innerHTML = models.map((m) => `<option value="$${esc(m.id)}">$${esc(m.id)}$${m.params ? " · " + esc(m.params) : ""}</option>`).join("")
+              + `<option value="__custom">✎ Type a model name…</option>`;
+            if (cur && models.some((m) => m.id === cur)) { modelSel.value = cur; modelIn.hidden = true; }
+            else if (cur) { modelSel.value = "__custom"; modelIn.hidden = false; }
+            else if (models.length) { modelSel.value = models[0].id; modelIn.value = models[0].id; modelIn.hidden = true; }
+            else { modelSel.value = "__custom"; modelIn.hidden = false; }
+            if (r.error) $$("#fModelInfo").innerHTML = `<span class="err">$${esc(r.error)}</span>`; else describe();
+          };
+          modelSel.onchange = () => { modelIn.hidden = modelSel.value !== "__custom"; if (modelSel.value !== "__custom") modelIn.value = modelSel.value; else modelIn.focus(); describe(); };
+          modelIn.oninput = describe;
+          $$("#fConn").onchange = () => { modelIn.value = ""; showFor(); loadModelList(); };
+          showFor(); loadModelList();
+
+          if (!isNew) {
+            $$("#chatWithBtn").onclick = () => { location.hash = "#/"; setTimeout(() => { $$("#chatAgent").value = a.name; $$("#chatAgent").onchange(); }, 50); };
+            $$("#delAgentBtn").onclick = async () => {
+              if (!confirm(`Delete agent "$${a.name}"?`)) return;
+              await api("/api/agents/" + encodeURIComponent(a.name), { method: "DELETE" }); S.agentSel = ""; renderAgentsPage();
+            };
+          }
+          f.onsubmit = async (e) => {
+            e.preventDefault();
+            const body = {
+              name: $$("#fName").value.trim(), color: $$("#fColor").value, description: $$("#fDesc").value.trim(),
+              connection: $$("#fConn").value, model: modelSel.value === "__custom" ? modelIn.value.trim() : modelSel.value,
+              system_prompt: $$("#fPrompt").value, thinking: $$("#fThink").value, effort: $$("#fEffort").value,
+              temperature: $$("#fTemp").value === "" ? null : +$$("#fTemp").value, context_length: +$$("#fCtx").value || 16384,
+              max_tokens: +$$("#fMaxTok").value || 16000, max_steps: +$$("#fSteps").value || 40,
+              tools: $$$$('input[name="tools"]:checked', f).map((x) => x.value),
+              delegates: $$$$("#fDelegates input:checked").map((x) => x.value),
+            };
+            try {
+              await api("/api/agents/" + encodeURIComponent(body.name), { method: "PUT", json: body });
+              S.agentSel = body.name; await renderAgentsPage(); $$("#agentMsg").innerHTML = '<span class="ok">Saved.</span>';
+            } catch (err) { $$("#agentMsg").innerHTML = `<span class="err">$${esc(err.message)}</span>`; }
+          };
+        }
+
+        // ============================================================ models page
+        async function loadConns() { S.conns = (await api("/api/connections")).connections; }
+
+        const PRESETS = [
+          { label: "Hugging Face Inference Providers", type: "openai", url: "https://router.huggingface.co/v1", key: "Hugging Face token (hf_…)" },
+          { label: "Hugging Face Inference Endpoint / TGI", type: "openai", url: "https://<your-endpoint>.endpoints.huggingface.cloud/v1", key: "Hugging Face token" },
+          { label: "Another Ollama server", type: "ollama", url: "http://host.docker.internal:11434", key: "usually none" },
+          { label: "vLLM server", type: "openai", url: "http://host.docker.internal:8000/v1", key: "if set with --api-key" },
+          { label: "llama.cpp server", type: "openai", url: "http://host.docker.internal:8080/v1", key: "if set" },
+          { label: "LM Studio", type: "openai", url: "http://host.docker.internal:1234/v1", key: "none" },
+          { label: "OpenAI", type: "openai", url: "https://api.openai.com/v1", key: "sk-…" },
+          { label: "OpenRouter", type: "openai", url: "https://openrouter.ai/api/v1", key: "sk-or-…" },
+          { label: "Anthropic (Claude)", type: "anthropic", url: "https://api.anthropic.com", key: "sk-ant-…" },
+          { label: "Other OpenAI-compatible API", type: "openai", url: "", key: "if needed" },
+        ];
+
+        $$("#addConnBtn").onclick = () => connForm(null);
+
+        function connForm(c) {
+          const f = $$("#connForm"); f.hidden = false;
+          f.innerHTML = `
+            <h2 style="margin:0;font-size:17px">$${c ? "Edit " + esc(c.name) : "Add a connection"}</h2>
+            $${c ? "" : `<label class="f" for="cPreset">Start from</label><select id="cPreset">$${PRESETS.map((p, i) => `<option value="$${i}">$${esc(p.label)}</option>`).join("")}</select>`}
+            <div class="row">
+              <div class="grow"><label class="f" for="cName">Name</label><input id="cName" value="$${esc(c?.name || "")}" required></div>
+              <div class="grow"><label class="f" for="cType">API type</label><select id="cType">
+                <option value="ollama">Ollama</option><option value="openai">OpenAI-compatible</option><option value="anthropic">Anthropic</option></select></div>
+            </div>
+            <label class="f" for="cUrl">Base URL</label><input id="cUrl" class="mono" value="$${esc(c?.base_url || "")}" required>
+            <div class="hint">For a server running on this PC (outside Docker), use <span class="mono">host.docker.internal</span> instead of localhost.</div>
+            <label class="f" for="cKey">API key</label><input id="cKey" type="password" autocomplete="off" placeholder="$${c?.has_key ? "saved (leave blank to keep)" : ""}">
+            <div class="row" style="margin-top:14px"><button class="btn primary">Save</button><button type="button" class="btn" id="cCancel">Cancel</button><span id="cMsg"></span></div>`;
+          if (c) $$("#cType").value = c.type;
+          const applyPreset = () => {
+            const p = PRESETS[+$$("#cPreset").value];
+            $$("#cName").value = p.label.replace(/ \(.*\)/, ""); $$("#cType").value = p.type; $$("#cUrl").value = p.url; $$("#cKey").placeholder = p.key;
+          };
+          if (!c) { $$("#cPreset").onchange = applyPreset; applyPreset(); }
+          $$("#cCancel").onclick = () => { f.hidden = true; };
+          f.onsubmit = async (e) => {
+            e.preventDefault();
+            const id = c?.id || $$("#cName").value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$$/g, "").slice(0, 40) || "conn";
+            const key = $$("#cKey").value;
+            if ($$("#cType").value === "ollama" && /huggingface\.co|hf\.co/.test($$("#cUrl").value)) {
+              $$("#cMsg").innerHTML = `<span class="err">Hugging Face isn't an Ollama server: use API type “OpenAI-compatible”. To download Hugging Face models, use the Ollama card's download box.</span>`;
+              return;
+            }
+            try {
+              await api("/api/connections/" + id, { method: "PUT", json: { name: $$("#cName").value, type: $$("#cType").value, base_url: $$("#cUrl").value, api_key: key ? key : (c ? null : "") } });
+              f.hidden = true; renderModelsPage();
+            } catch (err) { $$("#cMsg").innerHTML = `<span class="err">$${esc(err.message)}</span>`; }
+          };
+          f.scrollIntoView({ behavior: "smooth" });
+        }
+
+        async function renderModelsPage() {
+          await loadConns();
+          const list = $$("#connList"); list.innerHTML = "";
+          for (const c of S.conns) {
+            const card = h(`<div class="card">
+              <div class="row"><div class="grow"><b style="font-size:16px">$${esc(c.name)}</b>
+                <span class="badge">$${{ ollama: "Ollama", openai: "OpenAI-compatible", anthropic: "Anthropic" }[c.type]}</span>
+                $${c.has_key ? '<span class="badge">key saved</span>' : ""}
+                <div class="muted mono" style="font-size:12px">$${esc(c.base_url)}</div></div>
+                <button class="btn small" data-act="edit">Edit</button><button class="btn small danger" data-act="del">Remove</button></div>
+              <div class="conn-models" style="margin-top:10px"><span class="muted">Loading models…</span></div>
+              <div class="conn-extra"></div></div>`);
+            list.append(card);
+            $$('[data-act="edit"]', card).onclick = () => connForm(c);
+            $$('[data-act="del"]', card).onclick = async () => {
+              if (!confirm(`Remove the connection "$${c.name}"?`)) return;
+              try { await api("/api/connections/" + c.id, { method: "DELETE" }); renderModelsPage(); } catch (e) { alert(e.message); }
+            };
+            fillConn(card, c);
+          }
+        }
+
+        async function fillConn(card, c) {
+          const box = $$(".conn-models", card), extra = $$(".conn-extra", card);
+          let r;
+          try { r = await api(`/api/connections/$${c.id}/models`); } catch (e) { r = { models: [], error: e.message }; }
+          const caps = (m) => (m.capabilities || []).filter((x) => ["tools", "vision", "thinking"].includes(x)).map((x) => `<span class="badge cap-$${x}">$${x}</span>`).join("");
+          const rows = (ms) => ms.map((m) => `<tr><td class="mono">$${esc(m.id)}$${m.manual ? ' <span class="badge">added by hand</span>' : ""}</td>
+            <td class="muted">$${esc([m.params, m.quant].filter(Boolean).join(" · "))}</td><td class="muted">$${fmtSize(m.size)}</td><td>$${caps(m)}</td>
+            <td style="text-align:right">$${c.type === "ollama" || m.manual ? `<button class="btn small" data-rm="$${esc(m.id)}">$${c.type === "ollama" ? "Delete" : "Remove"}</button>` : ""}</td></tr>`).join("");
+          let html = r.error ? `<div class="err" style="margin-bottom:6px">Couldn't list models: $${esc(r.error)}</div>` : "";
+          const shown = r.models.slice(0, 60);
+          html += shown.length ? `<table><thead><tr><th>Model</th><th>Details</th><th>Size</th><th>Supports</th><th></th></tr></thead><tbody>$${rows(shown)}</tbody></table>`
+            + (r.models.length > 60 ? `<div class="muted" style="margin-top:6px">…and $${r.models.length - 60} more. Type any model name in an agent's settings.</div>` : "")
+            : `<div class="muted">$${c.type === "ollama" ? "No models downloaded yet." : "No models listed. Add model IDs below."}</div>`;
+          box.innerHTML = html;
+          $$$$("[data-rm]", box).forEach((b) => b.onclick = async () => {
+            if (!confirm(c.type === "ollama" ? `Delete $${b.dataset.rm} from Ollama? (frees disk space; you can download it again)` : `Remove $${b.dataset.rm}?`)) return;
+            try { await api(`/api/connections/$${c.id}/models/$${encodeURIComponent(b.dataset.rm)}`, { method: "DELETE" }); fillConn(card, c); } catch (e) { alert(e.message); }
+          });
+
+          if (c.type === "ollama") {
+            extra.innerHTML = `
+              <label class="f">Download a model</label>
+              <div class="row"><input class="grow mono" placeholder="e.g. gemma4, gemma4:12b, qwen3:8b, hf.co/<user>/<repo>:Q4_K_M" data-pull>
+                <button class="btn primary" data-pullbtn>Download</button></div>
+              <div class="chips">$${["gemma4", "gemma4:12b", "qwen3:8b", "qwen3:4b", "llama3.2-vision"].map((m) => `<button class="chip" data-chip="$${m}">$${m}</button>`).join("")}
+                <a class="chip" href="https://ollama.com/library" target="_blank" rel="noopener">Browse Ollama ↗</a>
+                <a class="chip" href="https://huggingface.co/models?library=gguf&sort=trending" target="_blank" rel="noopener">Hugging Face GGUF models ↗</a></div>
+              <div data-pullstatus class="hint"></div><div class="progress" data-pullbar hidden><div></div></div>
+              <label class="f">Import from the <span class="mono">models</span> folder</label>
+              <div data-local class="muted">Looking for .gguf files…</div>`;
+            const inp = $$("[data-pull]", extra);
+            $$$$("[data-chip]", extra).forEach((ch) => ch.onclick = () => { inp.value = ch.dataset.chip; });
+            $$("[data-pullbtn]", extra).onclick = () => pull(c, inp.value.trim(), extra, () => fillConn(card, c));
+            inp.onkeydown = (e) => { if (e.key === "Enter") $$("[data-pullbtn]", extra).click(); };
+            const lf = (await api("/api/local-models")).files;
+            $$("[data-local]", extra).innerHTML = lf.length ? lf.map((f) => `
+              <div class="row" style="margin:6px 0"><span class="mono grow">$${esc(f.file)} <span class="muted">($${fmtSize(f.size)})</span></span>
+                <input style="width:200px" class="mono" value="$${esc(f.file.split("/").pop().replace(/\.gguf$$/i, "").toLowerCase().replace(/[^a-z0-9._:-]+/g, "-"))}" data-name>
+                <button class="btn small" data-import="$${esc(f.file)}">Import</button></div>`).join("") + `<div data-impstatus class="hint"></div><div class="progress" data-impbar hidden><div></div></div>`
+              : `Copy .gguf files into the <span class="mono">models</span> folder next to docker-compose.yml, then refresh this page.`;
+            $$$$("[data-import]", extra).forEach((b) => b.onclick = () => importGguf(c, b.dataset.import, $$("[data-name]", b.parentElement).value.trim(), extra, () => fillConn(card, c)));
+          } else {
+            extra.innerHTML = `
+              <label class="f">Add a model by ID</label>
+              <div class="row"><input class="grow mono" placeholder="$${c.type === "anthropic" ? "claude-opus-5-5" : "e.g. Qwen/Qwen3-Coder-30B-A3B-Instruct or meta-llama/Llama-3.3-70B-Instruct:groq"}" data-add>
+                <button class="btn" data-addbtn>Add</button></div>
+              $${c.base_url.includes("huggingface.co") ? '<div class="hint">These run on Hugging Face&#39;s servers. They need a Hugging Face token with the “Inference Providers” permission (Edit → API key). Model IDs are the repo names from huggingface.co; add <span class="mono">:provider</span> to pick a provider.</div><div class="hint"><b>To download a Hugging Face model and run it on this PC</b>, use the download box on the <b>Ollama</b> card with <span class="mono">hf.co/&lt;user&gt;/&lt;repo&gt;:Q4_K_M</span>.</div>' : ""}`;
+            $$("[data-addbtn]", extra).onclick = async () => {
+              const v = $$("[data-add]", extra).value.trim(); if (!v) return;
+              await api(`/api/connections/$${c.id}/models`, { method: "POST", json: { model: v } }); fillConn(card, c);
+            };
+          }
+        }
+
+        async function pull(c, model, box, done) {
+          if (!model) return;
+          const st = $$("[data-pullstatus]", box), bar = $$("[data-pullbar]", box);
+          bar.hidden = false; st.textContent = "Starting download of " + model + "…";
+          try {
+            await streamLines(`/api/connections/$${c.id}/pull`, { model }, (d) => {
+              if (d.error) throw new Error(d.error);
+              const pct = d.total ? Math.round((d.completed || 0) / d.total * 100) : null;
+              st.textContent = `$${model}: $${d.status}$${pct != null ? ` $${pct}% ($${fmtSize(d.completed || 0)} of $${fmtSize(d.total)})` : ""}`;
+              if (pct != null) $$("div", bar).style.width = pct + "%";
+            });
+            st.innerHTML = `<span class="ok">✓ $${esc(model)} is ready. Choose it in an agent's settings.</span>`; bar.hidden = true; done();
+          } catch (e) { st.innerHTML = `<span class="err">Download failed: $${esc(e.message)}</span>`; bar.hidden = true; }
+        }
+
+        async function importGguf(c, file, name, box, done) {
+          const st = $$("[data-impstatus]", box), bar = $$("[data-impbar]", box);
+          bar.hidden = false; st.textContent = "Importing " + file + "…";
+          try {
+            await streamLines(`/api/connections/$${c.id}/import`, { file, name }, (d) => {
+              if (d.error) throw new Error(d.error);
+              const pct = d.total ? Math.round((d.completed || 0) / d.total * 100) : null;
+              st.textContent = `$${d.status}$${pct != null ? ` $${pct}%` : ""}`;
+              if (pct != null) $$("div", bar).style.width = pct + "%";
+            });
+            st.innerHTML = `<span class="ok">✓ Imported as $${esc(name)}.</span>`; bar.hidden = true; done();
+          } catch (e) { st.innerHTML = `<span class="err">Import failed: $${esc(e.message)}</span>`; bar.hidden = true; }
+        }
+
+        // ============================================================ files page
+        let filePath = ".";
+        async function loadFiles(path = filePath) {
+          try {
+            const r = await api("/api/files?path=" + encodeURIComponent(path));
+            filePath = r.path;
+            const parts = r.path === "." ? [] : r.path.split("/");
+            $$("#crumbs").innerHTML = `<a href="#" data-p=".">workspace</a>` + parts.map((p, i) => ` / <a href="#" data-p="$${esc(parts.slice(0, i + 1).join("/"))}">$${esc(p)}</a>`).join("");
+            $$$$("#crumbs a").forEach((a) => a.onclick = (e) => { e.preventDefault(); loadFiles(a.dataset.p); });
+            const join = (n) => (r.path === "." ? n : r.path + "/" + n);
+            $$("#fileRows").innerHTML = r.items.map((i) => `<tr>
+              <td>$${i.dir ? `<a href="#" data-dir="$${esc(join(i.name))}">📁 $${esc(i.name)}</a>` : `<a href="$${esc(withKey("/api/files/raw?path=" + encodeURIComponent(join(i.name))))}" target="_blank" rel="noopener">$${esc(i.name)}</a>`}</td>
+              <td class="muted">$${i.dir ? "" : fmtSize(i.size) || "0 B"}</td><td class="muted">$${new Date(i.mtime * 1000).toLocaleString()}</td></tr>`).join("") || `<tr><td colspan="3" class="muted">Empty folder.</td></tr>`;
+            $$$$("#fileRows [data-dir]").forEach((a) => a.onclick = (e) => { e.preventDefault(); loadFiles(a.dataset.dir); });
+          } catch (e) { $$("#fileRows").innerHTML = `<tr><td colspan="3" class="err">$${esc(e.message)}</td></tr>`; }
+        }
+        $$("#uploadInput").onchange = async (e) => {
+          for (const f of e.target.files) {
+            const fd = new FormData(); fd.append("path", filePath); fd.append("file", f);
+            try { await api("/api/files/upload", { method: "POST", body: fd }); } catch (err) { alert(err.message); }
+          }
+          e.target.value = ""; loadFiles();
+        };
+
+        // ============================================================ start
+        (async () => {
+          try {
+            await api("/api/info");
+            await Promise.all([loadAgents(), loadChats()]);
+            route();
+            setInterval(() => loadChats().catch(() => {}), 8000);
+          } catch (e) { thread.innerHTML = `<div class="notice error">$${esc(e.message)}</div>`; }
+        })();
+        __APP_JS__
+
+        USER app
+        WORKDIR /app
+        EXPOSE 8080
+        CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8080"]
+    image: agentic-portal:latest
+    pull_policy: build
+    environment:
+      DATA_DIR: /data
+      SECRETS_DIR: /secrets
+      MODELS_DIR: /models
+      SANDBOX_URL: http://sandbox:8000
+      OLLAMA_URL: http://ollama:11434
+      PORTAL_API_KEY: ${PORTAL_API_KEY:-}
+      # Only used to pre-fill connections on first start; manage keys in the portal afterwards.
+      HF_TOKEN: ${HF_TOKEN:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes:
+      - ./data:/data
+      - ./models:/models:ro
+      - portal-secrets:/secrets
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:8080:8080"
+    networks: [models, sandbox]
+    depends_on:
+      setup: {condition: service_completed_successfully}
+      sandbox: {condition: service_started}
+
+  # ------------------------------------------------------------------ sandbox (where agent code runs)
+  # Sees only ./workspace. Not reachable from the host; can't reach Ollama or the portal's keys.
+  sandbox:
+    <<: *hardened
+    build:
+      context: .
+      dockerfile_inline: |
+        # syntax=docker/dockerfile:1
+        FROM python:3.12-slim-bookworm
+        ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+        RUN apt-get update && apt-get install -y --no-install-recommends \
+              git curl ca-certificates build-essential \
+              imagemagick ffmpeg libgl1 libglib2.0-0 ripgrep jq unzip \
+            && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+            && apt-get install -y --no-install-recommends nodejs \
+            && rm -rf /var/lib/apt/lists/*
+        RUN pip install fastapi uvicorn python-multipart numpy pillow \
+              opencv-python-headless scikit-image matplotlib pandas requests
+        RUN useradd --create-home --uid 1000 --shell /bin/bash agent \
+            && mkdir -p /workspace && chown agent:agent /workspace
+        USER agent
+        WORKDIR /workspace
+        ENV PATH="/home/agent/.local/bin:$${PATH}" NPM_CONFIG_PREFIX=/home/agent/.local
+
+        COPY <<'__SERVER_PY__' /opt/sandbox/server.py
+        import asyncio, base64, codecs, io, json, os, shutil, signal
+        from pathlib import Path
+        from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+        from fastapi.responses import StreamingResponse
+        from fastapi.responses import FileResponse
+        from pydantic import BaseModel
+
+        WS = Path("/workspace").resolve()
+        MAX_OUT = 60_000
+        app = FastAPI()
+
+        def resolve(p: str) -> Path:
+            full = (WS / p).resolve()
+            if full != WS and WS not in full.parents:
+                raise HTTPException(400, f"path must be inside /workspace: {p}")
+            return full
+
+        def clip(s: str, n: int = MAX_OUT) -> str:
+            return s if len(s) <= n else s[: n // 2] + f"\n... [{len(s) - n} chars truncated] ...\n" + s[-n // 2 :]
+
+        class ExecReq(BaseModel):
+            command: str
+            timeout: int = 120
+            cwd: str = "."
+
+        @app.get("/health")
+        async def health():
+            return {"ok": True}
+
+        @app.post("/exec")
+        async def exec_(r: ExecReq):
+            proc = await asyncio.create_subprocess_exec(
+                "bash", "-lc", r.command, cwd=resolve(r.cwd),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True)
+            timed_out = False
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=max(1, min(r.timeout, 3600)))
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                timed_out = True
+                try: os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError: pass
+                out, _ = await proc.communicate()
+            return {"exit_code": proc.returncode, "timed_out": timed_out,
+                    "output": clip(out.decode(errors="replace"))}
+
+        @app.post("/exec_stream")
+        async def exec_stream(r: ExecReq):
+            """Streams output as NDJSON lines {"out": "..."}; last line {"exit_code", "timed_out"}.
+            If the client disconnects, the whole process group is killed."""
+            proc = await asyncio.create_subprocess_exec(
+                "bash", "-lc", r.command, cwd=resolve(r.cwd),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True)
+            limit = max(1, min(r.timeout, 3600))
+
+            def kill():
+                try: os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError: pass
+
+            async def gen():
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + limit
+                timed_out = False
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                try:
+                    while True:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            timed_out = True
+                            kill()
+                            break
+                        try:
+                            chunk = await asyncio.wait_for(proc.stdout.read(4096), timeout=min(remaining, 1.0))
+                        except asyncio.TimeoutError:
+                            continue
+                        if not chunk:
+                            break
+                        text = decoder.decode(chunk)
+                        if text:
+                            yield json.dumps({"out": text}) + "\n"
+                    code = await proc.wait()
+                    yield json.dumps({"exit_code": code, "timed_out": timed_out}) + "\n"
+                finally:
+                    if proc.returncode is None:
+                        kill()
+                        await proc.wait()
+
+            return StreamingResponse(gen(), media_type="application/x-ndjson")
+
+        class PathReq(BaseModel):
+            path: str = "."
+
+        @app.post("/read")
+        async def read(r: PathReq):
+            f = resolve(r.path)
+            if not f.is_file(): raise HTTPException(404, f"not a file: {r.path}")
+            return {"content": clip(f.read_text(errors="replace"), 200_000), "size": f.stat().st_size}
+
+        class WriteReq(BaseModel):
+            path: str
+            content: str
+
+        @app.post("/write")
+        async def write(r: WriteReq):
+            f = resolve(r.path)
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(r.content)
+            return {"written": str(f.relative_to(WS)), "bytes": f.stat().st_size}
+
+        @app.post("/list")
+        async def list_(r: PathReq):
+            d = resolve(r.path)
+            if not d.is_dir(): raise HTTPException(404, f"not a directory: {r.path}")
+            items = []
+            for c in sorted(d.iterdir(), key=lambda c: (not c.is_dir(), c.name.lower()))[:1000]:
+                st = c.stat()
+                items.append({"name": c.name, "dir": c.is_dir(), "size": st.st_size, "mtime": st.st_mtime})
+            return {"path": str(d.relative_to(WS)) if d != WS else ".", "items": items}
+
+        class ImageReq(BaseModel):
+            path: str
+            max_side: int = 1568
+
+        @app.post("/image")
+        async def image(r: ImageReq):
+            from PIL import Image
+            f = resolve(r.path)
+            if not f.is_file(): raise HTTPException(404, f"not a file: {r.path}")
+            img = Image.open(f)
+            w, h = img.size
+            img.thumbnail((r.max_side, r.max_side))
+            buf = io.BytesIO()
+            if img.mode in ("RGBA", "LA", "P"):
+                img.convert("RGBA").save(buf, "PNG"); mt = "image/png"
+            else:
+                img.convert("RGB").save(buf, "JPEG", quality=90); mt = "image/jpeg"
+            return {"media_type": mt, "data": base64.b64encode(buf.getvalue()).decode(),
+                    "original_size": [w, h], "sent_size": list(img.size)}
+
+        @app.get("/raw")
+        async def raw(path: str):
+            f = resolve(path)
+            if not f.is_file(): raise HTTPException(404, f"not a file: {path}")
+            return FileResponse(f, filename=f.name)
+
+        @app.post("/upload")
+        async def upload(path: str = Form("."), file: UploadFile = File(...)):
+            d = resolve(path)
+            d.mkdir(parents=True, exist_ok=True)
+            dest = resolve(str((d / Path(file.filename).name).relative_to(WS)))
+            with dest.open("wb") as out:
+                shutil.copyfileobj(file.file, out)
+            return {"saved": str(dest.relative_to(WS)), "bytes": dest.stat().st_size}
+        __SERVER_PY__
+
+        CMD ["uvicorn", "--app-dir", "/opt/sandbox", "server:app", "--host", "0.0.0.0", "--port", "8000"]
+    image: agentic-sandbox:latest
+    pull_policy: build
+    container_name: agentic-sandbox
+    user: "1000:1000"
+    volumes:
+      - ./workspace:/workspace:rw
+      - agent-home:/home/agent        # pip --user installs persist here
+    depends_on:
+      setup: {condition: service_completed_successfully}
+    pids_limit: 512
+    mem_limit: ${SANDBOX_MEMORY:-8g}
+    cpus: ${SANDBOX_CPUS:-4}
+    networks: [sandbox]
+
+  # ------------------------------------------------------------------ Ollama (local models)
+  # Uses an NVIDIA GPU by default. Without one, start with:
+  #   docker compose --profile cpu up -d --scale ollama=0
+  # Both answer at http://ollama:11434.
+  ollama:
+    image: ollama/ollama:latest
+    gpus: all
+    environment: &ollama-env
+      OLLAMA_KEEP_ALIVE: 30m
+      OLLAMA_FLASH_ATTENTION: "1"
+      OLLAMA_CONTEXT_LENGTH: ${OLLAMA_CONTEXT_LENGTH:-8192}
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-1}
+    volumes: [ollama-models:/root/.ollama]
+    networks: [models]
+    restart: unless-stopped
+
+  ollama-cpu:
+    image: ollama/ollama:latest
+    profiles: [cpu]
+    environment: *ollama-env
+    volumes: [ollama-models:/root/.ollama]
+    networks:
+      models: { aliases: [ollama] }
+    restart: unless-stopped
+
+networks:
+  models: {}
+  sandbox: {}
+
+volumes:
+  agent-home:
+  ollama-models:
+  portal-secrets:
